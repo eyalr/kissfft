@@ -246,6 +246,17 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
 }
 #endif
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+/* A 32-bit length has at most 19 stages: at most one radix 2, and
+ * every other radix is at least 3. The last two factor slots are free. */
+enum { KF_BLUESTEIN_RADIX = 2*MAXFACTORS - 2, KF_BLUESTEIN_PADDED };
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int kf_bfly_bluestein(kiss_fft_cpx *Fout, size_t fstride,
+        const kiss_fft_cfg st, int m, int radix);
+#endif
+
 /* perform the butterfly for one stage of a mixed radix FFT */
 static void kf_bfly_generic(
         kiss_fft_cpx * Fout,
@@ -271,6 +282,8 @@ static void kf_bfly_generic(
         case 11: kf_bfly_small_odd(Fout, fstride, st, m, 11); return;
         case 13: kf_bfly_small_odd(Fout, fstride, st, m, 13); return;
     }
+    if (p == st->factors[KF_BLUESTEIN_RADIX] && kf_bfly_bluestein(Fout, fstride, st, m, p))
+        return;
 #endif
 
 #ifndef KISS_FFT_USE_ALLOCA
@@ -329,7 +342,11 @@ void kf_work(
 #ifdef _OPENMP
     // use openmp extensions at the
     // top-level (not recursive)
-    if (fstride==1 && p<=5 && m!=1)
+    if (fstride==1 && p<=5 && m!=1
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+            && st->factors[KF_BLUESTEIN_PADDED] >= 0
+#endif
+            )
     {
         int k;
 
@@ -378,12 +395,74 @@ void kf_work(
     }
 }
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+static size_t kf_bluestein_kernel_offset(int nfft, int radix, int padded)
+{
+    const size_t twiddle_and_chirp = (size_t)nfft + radix;
+    return twiddle_and_chirp > (size_t)padded ? twiddle_and_chirp : (size_t)padded;
+}
+
+static size_t kf_bluestein_state_offset(int nfft, int radix, int padded)
+{
+    const size_t coeffs = kf_bluestein_kernel_offset(nfft, radix, padded) + padded;
+    return KISS_FFT_PACK_SIZE_UP(sizeof(struct kiss_fft_state) +
+                                (coeffs - 1)*sizeof(kiss_fft_cpx));
+}
+
+/* Each call owns its work buffers. A single immutable plan may be shared by
+ * concurrent transforms and by the OpenMP branches of one transform. */
+static int kf_bfly_bluestein(kiss_fft_cpx *Fout, size_t fstride,
+        const kiss_fft_cfg st, int m, int radix)
+{
+    const int padded = st->factors[KF_BLUESTEIN_PADDED];
+    const size_t offset = kf_bluestein_state_offset(st->nfft, radix, padded);
+    const kiss_fft_cfg conv = (kiss_fft_cfg)((char*)st + offset);
+    const kiss_fft_cpx *chirp = st->twiddles + st->nfft;
+    const kiss_fft_cpx *kernel = st->twiddles +
+        kf_bluestein_kernel_offset(st->nfft, radix, padded);
+    kiss_fft_cpx *buf = (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(2*(size_t)padded*sizeof(*buf));
+    kiss_fft_cpx *spectrum;
+    int i, u;
+
+    if (!buf)
+        return 0;
+    spectrum = buf + padded;
+
+    for (u = 0; u < m; ++u) {
+        const size_t phase = u*fstride;
+        for (i = 0; i < radix; ++i) {
+            const kiss_fft_cpx sample = Fout[i*m + u];
+            kiss_fft_cpx value = sample;
+            if (phase)
+                C_MUL(value, sample, st->twiddles[i*phase]);
+            C_MUL(buf[i], value, chirp[i]);
+        }
+        memset(buf + radix, 0, (padded - radix)*sizeof(*buf));
+        kiss_fft(conv, buf, spectrum);
+
+        /* Use the same forward FFT for the inverse convolution. */
+        for (i = 0; i < padded; ++i) {
+            C_MUL(buf[i], spectrum[i], kernel[i]);
+            buf[i].i = -buf[i].i;
+        }
+        kiss_fft(conv, buf, spectrum);
+
+        for (i = 0; i < radix; ++i) {
+            const kiss_fft_cpx value = { spectrum[i].r, -spectrum[i].i };
+            C_MUL(Fout[i*m + u], value, chirp[i]);
+        }
+    }
+    KISS_FFT_TMP_FREE(buf);
+    return 1;
+}
+#endif
+
 /*  facbuf is populated by p1,m1,p2,m2, ...
     where
     p[i] * m[i] = m[i-1]
     m0 = n                  */
 static
-void kf_factor(int n,int * facbuf)
+int *kf_factor(int n,int * facbuf)
 {
     int p=4;
     double floor_sqrt;
@@ -404,7 +483,85 @@ void kf_factor(int n,int * facbuf)
         *facbuf++ = p;
         *facbuf++ = n;
     } while (n > 1);
+    return facbuf;
 }
+
+static const double kf_pi = 3.141592653589793238462643383279502884197169399375105820974944;
+
+static void kf_init(kiss_fft_cfg st, int nfft, int inverse_fft)
+{
+    const double phase = inverse_fft ? 2*kf_pi : -2*kf_pi;
+    int i;
+    st->nfft = nfft;
+    st->inverse = inverse_fft;
+    for (i = 0; i < nfft; ++i)
+        kf_cexp(st->twiddles + i, phase*i / nfft);
+}
+
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+static int kf_bluestein_size(int nfft, int radix, size_t *total)
+{
+    int padded;
+    size_t coeffs, child_size;
+
+    /* Leave headroom for the enclosing real or multidimensional plan. */
+    if (radix < 257 || radix > 65536 ||
+            (size_t)nfft > SIZE_MAX/(8*sizeof(kiss_fft_cpx)))
+        return 0;
+
+    padded = kiss_fft_next_fast_size(2*radix - 1);
+    coeffs = kf_bluestein_kernel_offset(nfft, radix, padded) + padded;
+    child_size = sizeof(struct kiss_fft_state) +
+        (padded - 1)*sizeof(kiss_fft_cpx);
+
+#ifdef KISS_FFT_USE_ALLOCA
+    if (2*(size_t)padded*sizeof(kiss_fft_cpx) > 64*1024)
+        return 0;
+#endif
+    if (coeffs > (SIZE_MAX - child_size - 2*sizeof(struct kiss_fft_state))/
+                 sizeof(kiss_fft_cpx))
+        return 0;
+    *total = kf_bluestein_state_offset(nfft, radix, padded) + child_size;
+    return padded;
+}
+
+static void kf_init_bluestein(kiss_fft_cfg st, int nfft, int inverse_fft,
+        int radix, int padded)
+{
+    const size_t offset = kf_bluestein_state_offset(nfft, radix, padded);
+    const double phase = (inverse_fft ? -kf_pi : kf_pi) / radix;
+    const kiss_fft_scalar norm = (kiss_fft_scalar)1 / padded;
+    kiss_fft_cfg conv = (kiss_fft_cfg)((char*)st + offset);
+    kiss_fft_cpx *initial = st->twiddles;
+    kiss_fft_cpx *chirp = initial + nfft;
+    kiss_fft_cpx *kernel = initial + kf_bluestein_kernel_offset(nfft, radix, padded);
+    int i;
+
+    st->factors[KF_BLUESTEIN_RADIX] = radix;
+    st->factors[KF_BLUESTEIN_PADDED] = padded;
+    conv->factors[KF_BLUESTEIN_RADIX] = 0;
+    conv->factors[KF_BLUESTEIN_PADDED] = -1; /* Keep inner convolution FFTs serial. */
+    kf_factor(padded, conv->factors);
+    kf_init(conv, padded, 0);
+
+    /* Borrow the outer tables while building the plan. This keeps setup
+     * allocation-free when the caller supplies the plan buffer. */
+    memset(initial + radix, 0, (padded - 2*radix + 1)*sizeof(*initial));
+    for (i = 0; i < radix; ++i) {
+        const double angle = phase*((int64_t)i*i % (2*radix));
+        kf_cexp(initial + i, angle);
+        if (i)
+            initial[padded - i] = initial[i];
+    }
+    kiss_fft(conv, initial, kernel);
+    for (i = 0; i < padded; ++i)
+        C_MULBYSCALAR(kernel[i], norm);
+    for (i = 0; i < radix; ++i) {
+        chirp[i].r = initial[i].r;
+        chirp[i].i = -initial[i].i;
+    }
+}
+#endif
 
 /*
  *
@@ -425,27 +582,38 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     size_t memneeded = KISS_FFT_ALIGN_SIZE_UP(sizeof(struct kiss_fft_state)
         + sizeof(kiss_fft_cpx)*(nfft-1)); /* twiddle factors*/
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+    const size_t direct_size = memneeded;
+    int factors[2*MAXFACTORS];
+    const int *end = kf_factor(nfft, factors);
+    const int radix = end[-2];
+    int padded = kf_bluestein_size(nfft, radix, &memneeded);
+#endif
+
     if ( lenmem==NULL ) {
         st = ( kiss_fft_cfg)KISS_FFT_MALLOC( memneeded );
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+        if (!st && padded) {
+            padded = 0;
+            st = (kiss_fft_cfg)KISS_FFT_MALLOC(direct_size);
+        }
+#endif
     }else{
         if (mem != NULL && *lenmem >= memneeded)
             st = (kiss_fft_cfg)mem;
         *lenmem = memneeded;
     }
     if (st) {
-        int i;
-        st->nfft=nfft;
-        st->inverse = inverse_fft;
-
-        for (i=0;i<nfft;++i) {
-            const double pi=3.141592653589793238462643383279502884197169399375105820974944;
-            double phase = -2*pi*i / nfft;
-            if (st->inverse)
-                phase *= -1;
-            kf_cexp(st->twiddles+i, phase );
-        }
-
-        kf_factor(nfft,st->factors);
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+        memcpy(st->factors, factors, (end - factors)*sizeof(*factors));
+        st->factors[KF_BLUESTEIN_RADIX] = 0;
+        st->factors[KF_BLUESTEIN_PADDED] = 0;
+        if (padded)
+            kf_init_bluestein(st, nfft, inverse_fft, radix, padded);
+#else
+        kf_factor(nfft, st->factors);
+#endif
+        kf_init(st, nfft, inverse_fft);
     }
     return st;
 }

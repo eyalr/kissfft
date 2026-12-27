@@ -61,6 +61,10 @@ static int n_foreign_free = 0;     /* KISS_FFT_FREE on a block KISS_FFT_MALLOC d
 static int n_unknown_free = 0;     /* free of a pointer nobody allocated */
 
 static int failures = 0;
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+static size_t max_alloc = (size_t)-1;
+static int n_rejected;
+#endif
 
 static void *real_malloc(size_t n)
 {
@@ -101,8 +105,15 @@ static void drop_block(int i)
 
 static void *test_malloc(size_t n)
 {
-    char *raw = (char *)real_malloc(n + ALLOC_ALIGN);
+    char *raw;
     void *user;
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+    if (n > max_alloc) {
+        ++n_rejected;
+        return NULL;
+    }
+#endif
+    raw = (char *)real_malloc(n + ALLOC_ALIGN);
     if (raw == NULL)
         return NULL;
     user = (void *)(((uintptr_t)raw + ALLOC_ALIGN - 1) & ~(uintptr_t)(ALLOC_ALIGN - 1));
@@ -277,6 +288,81 @@ static void test_kiss_fft(int radix)
     end_scenario("kiss_fft");
 }
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+enum { LARGE_RADIX = 683 };
+
+static void check_bluestein_impulse(kiss_fft_cfg cfg)
+{
+    kiss_fft_cpx in[LARGE_RADIX] = {{0, 0}}, out[LARGE_RADIX];
+    int i;
+
+    in[3].r = 1;
+    kiss_fft(cfg, in, out);
+    for (i = 0; i < LARGE_RADIX; ++i) {
+        const double angle = -6*acos(-1.0)*i/LARGE_RADIX;
+        if (!(fabs(out[i].r - cos(angle)) < 2e-6 &&
+              fabs(out[i].i - sin(angle)) < 2e-6)) {
+            printf("FAIL: large-radix FFT impulse response at bin %d\n", i);
+            ++failures;
+            break;
+        }
+    }
+}
+
+static void test_bluestein(void)
+{
+    size_t size = 0, len;
+    void *mem;
+    kiss_fft_cfg cfg;
+
+    begin_scenario();
+    kiss_fft_alloc(LARGE_RADIX, 0, NULL, &size);
+    mem = real_malloc(size);
+    if (!mem) {
+        ++failures;
+        return;
+    }
+    len = size - 1;
+    if (kiss_fft_alloc(LARGE_RADIX, 0, mem, &len) || len != size) {
+        printf("FAIL: large-radix FFT did not report its full plan size\n");
+        ++failures;
+    }
+    cfg = kiss_fft_alloc(LARGE_RADIX, 0, mem, &len);
+    if (cfg != mem || n_wrapper_alloc) {
+        printf("FAIL: large-radix FFT allocated outside its supplied plan buffer\n");
+        ++failures;
+    } else {
+        check_bluestein_impulse(cfg);
+#ifndef KISS_FFT_USE_ALLOCA
+        max_alloc = LARGE_RADIX*sizeof(kiss_fft_cpx);
+        n_rejected = 0;
+        check_bluestein_impulse(cfg);
+        if (n_rejected != 1) {
+            printf("FAIL: did not exercise the large-radix scratch fallback\n");
+            ++failures;
+        }
+        max_alloc = (size_t)-1;
+#endif
+    }
+    real_free(mem);
+    end_scenario("large-radix caller plan and scratch fallback");
+
+    begin_scenario();
+    max_alloc = size - 1;
+    n_rejected = 0;
+    cfg = kiss_fft_alloc(LARGE_RADIX, 0, NULL, NULL);
+    if (n_rejected != 1 || !cfg) {
+        printf("FAIL: did not exercise the large-radix plan allocation fallback\n");
+        ++failures;
+    } else {
+        check_bluestein_impulse(cfg);
+    }
+    max_alloc = (size_t)-1;
+    kiss_fft_free(cfg);
+    end_scenario("large-radix plan allocation fallback");
+}
+#endif
+
 static void test_kiss_fftr(void)
 {
     kiss_fft_scalar in[16];
@@ -344,6 +430,9 @@ int main(void)
     test_harness();
     test_kiss_fft(7);
     test_kiss_fft(17);
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+    test_bluestein();
+#endif
     test_kiss_fftr();
     test_kiss_fftnd();
     test_kiss_fftndr();
