@@ -289,9 +289,9 @@ static void test_kiss_fft(int radix)
 }
 
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
-enum { LARGE_RADIX = 683 };
+enum { LARGE_RADIX = 769 };
 
-static void check_bluestein_impulse(kiss_fft_cfg cfg, int n)
+static void check_convolution_impulse(kiss_fft_cfg cfg, int n)
 {
     kiss_fft_cpx in[LARGE_RADIX] = {{0, 0}}, out[LARGE_RADIX];
     int i;
@@ -312,7 +312,7 @@ static void check_bluestein_impulse(kiss_fft_cfg cfg, int n)
     }
 }
 
-static void test_bluestein(int n, int padded)
+static void test_convolution(int n, int padded)
 {
     size_t size = 0, len;
     void *mem;
@@ -335,15 +335,15 @@ static void test_bluestein(int n, int padded)
         printf("FAIL: large-radix FFT allocated outside its supplied plan buffer\n");
         ++failures;
     } else {
-        if (cfg->factors[KF_BLUESTEIN_PADDED] != padded) {
+        if (cfg->factors[KF_CONVOLUTION_PADDED] != padded) {
             printf("FAIL: large-radix FFT selected the wrong convolution length\n");
             ++failures;
         }
-        check_bluestein_impulse(cfg, n);
+        check_convolution_impulse(cfg, n);
 #ifndef KISS_FFT_USE_ALLOCA
         max_alloc = n*sizeof(kiss_fft_cpx);
         n_rejected = 0;
-        check_bluestein_impulse(cfg, n);
+        check_convolution_impulse(cfg, n);
         if (n_rejected != 1) {
             printf("FAIL: did not exercise the large-radix scratch fallback\n");
             ++failures;
@@ -362,25 +362,25 @@ static void test_bluestein(int n, int padded)
         printf("FAIL: did not exercise the large-radix plan allocation fallback\n");
         ++failures;
     } else {
-        check_bluestein_impulse(cfg, n);
+        check_convolution_impulse(cfg, n);
     }
     max_alloc = (size_t)-1;
     kiss_fft_free(cfg);
     end_scenario("large-radix plan allocation fallback");
 }
 
-static void test_bluestein_power_of_two(void)
+static void test_convolution_large_rader(void)
 {
 #ifdef KISS_FFT_USE_ALLOCA
-    const int padded = 0; /* Both convolution lengths exceed the stack cap. */
+    const int padded = sizeof(kiss_fft_scalar) == sizeof(float) ? 4050 : 0;
 #else
-    const int padded = sizeof(kiss_fft_scalar) == sizeof(float) ? 8100 : 8192;
+    const int padded = 4050;
 #endif
     kiss_fft_cfg cfg;
 
     begin_scenario();
     cfg = kiss_fft_alloc(4051, 0, NULL, NULL);
-    if (!cfg || cfg->factors[KF_BLUESTEIN_PADDED] != padded) {
+    if (!cfg || cfg->factors[KF_CONVOLUTION_PADDED] != padded) {
         printf("FAIL: large-radix FFT selected the wrong padding near a power of two\n");
         ++failures;
     }
@@ -457,10 +457,12 @@ int main(void)
     test_kiss_fft(7);
     test_kiss_fft(17);
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
-    test_bluestein(257, 540); /* Retain the radix-5 leaf. */
-    test_bluestein(271, 540); /* Shorter convolution shares the endpoints. */
-    test_bluestein(LARGE_RADIX, 1440);
-    test_bluestein_power_of_two();
+    test_convolution(257, 256);
+    test_convolution(641, 640);
+    test_convolution(769, 768);
+    test_convolution(271, 270); /* Smooth predecessor also uses Rader. */
+    test_convolution(683, 1440);
+    test_convolution_large_rader();
 #endif
     test_kiss_fftr();
     test_kiss_fftnd();

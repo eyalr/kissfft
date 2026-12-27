@@ -249,11 +249,11 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
 /* A 32-bit length has at most 19 stages: at most one radix 2, and
  * every other radix is at least 3. The last two factor slots are free. */
-enum { KF_BLUESTEIN_RADIX = 2*MAXFACTORS - 2, KF_BLUESTEIN_PADDED };
+enum { KF_CONVOLUTION_RADIX = 2*MAXFACTORS - 2, KF_CONVOLUTION_PADDED };
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
-static int kf_bfly_bluestein(kiss_fft_cpx *Fout, size_t fstride,
+static int kf_bfly_convolution(kiss_fft_cpx *Fout, size_t fstride,
         const kiss_fft_cfg st, int m, int radix);
 #endif
 
@@ -282,7 +282,7 @@ static void kf_bfly_generic(
         case 11: kf_bfly_small_odd(Fout, fstride, st, m, 11); return;
         case 13: kf_bfly_small_odd(Fout, fstride, st, m, 13); return;
     }
-    if (p == st->factors[KF_BLUESTEIN_RADIX] && kf_bfly_bluestein(Fout, fstride, st, m, p))
+    if (p == st->factors[KF_CONVOLUTION_RADIX] && kf_bfly_convolution(Fout, fstride, st, m, p))
         return;
 #endif
 
@@ -344,7 +344,7 @@ void kf_work(
     // top-level (not recursive)
     if (fstride==1 && p<=5 && m!=1
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
-            && st->factors[KF_BLUESTEIN_PADDED] >= 0
+            && st->factors[KF_CONVOLUTION_PADDED] >= 0
 #endif
             )
     {
@@ -396,30 +396,132 @@ void kf_work(
 }
 
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
-static size_t kf_bluestein_kernel_offset(int nfft, int radix, int padded)
+static int kf_rader_eligible(int radix)
 {
-    const size_t twiddle_and_chirp = (size_t)nfft + radix;
+    int rest = radix - 1;
+    while (rest % 2 == 0)
+        rest /= 2;
+    while (rest % 3 == 0)
+        rest /= 3;
+    while (rest % 5 == 0)
+        rest /= 5;
+    return rest == 1;
+}
+
+static int kf_rader_mod_pow(int base, int exponent, int modulus)
+{
+    uint64_t value = 1, power = base;
+    while (exponent) {
+        if (exponent & 1)
+            value = value*power % modulus;
+        power = power*power % modulus;
+        exponent >>= 1;
+    }
+    return (int)value;
+}
+
+/* The radix is prime and radix - 1 is 2/3/5-smooth. Test the
+ * maximal proper divisors of the group order to find a generator. */
+static int kf_rader_generator(int radix)
+{
+    const int order = radix - 1;
+    int candidate;
+    for (candidate = 2; candidate < radix; ++candidate) {
+        if (kf_rader_mod_pow(candidate, order/2, radix) != 1 &&
+                (order % 3 || kf_rader_mod_pow(candidate, order/3, radix) != 1) &&
+                (order % 5 || kf_rader_mod_pow(candidate, order/5, radix) != 1))
+            return candidate;
+    }
+    return 0;
+}
+
+static int kf_rader_index(const unsigned char *map, int i)
+{
+    uint16_t index;
+    memcpy(&index, map + i*sizeof(index), sizeof(index));
+    return index;
+}
+
+static void kf_rader_set_index(unsigned char *map, int i, uint16_t index)
+{
+    memcpy(map + i*sizeof(index), &index, sizeof(index));
+}
+
+static size_t kf_convolution_kernel_offset(int nfft, int radix, int padded)
+{
+    const size_t extra = padded < radix
+        ? (2*(size_t)padded*sizeof(uint16_t) + sizeof(kiss_fft_cpx) - 1)/sizeof(kiss_fft_cpx)
+        : (size_t)radix;
+    const size_t twiddle_and_chirp = (size_t)nfft + extra;
     return twiddle_and_chirp > (size_t)padded ? twiddle_and_chirp : (size_t)padded;
 }
 
-static size_t kf_bluestein_state_offset(int nfft, int radix, int padded)
+static size_t kf_convolution_state_offset(int nfft, int radix, int padded)
 {
-    const size_t coeffs = kf_bluestein_kernel_offset(nfft, radix, padded) + padded;
+    const size_t coeffs = kf_convolution_kernel_offset(nfft, radix, padded) + padded;
     return KISS_FFT_PACK_SIZE_UP(sizeof(struct kiss_fft_state) +
                                 (coeffs - 1)*sizeof(kiss_fft_cpx));
 }
 
+static kiss_fft_cpx kf_convolve(kiss_fft_cpx *buf, kiss_fft_cpx *spectrum,
+        const kiss_fft_cpx *kernel, kiss_fft_cfg conv)
+{
+    int i;
+    kiss_fft_cpx dc;
+
+    kiss_fft(conv, buf, spectrum);
+    dc = spectrum[0];
+    /* Conjugate before and after the second forward FFT to invert it. */
+    for (i = 0; i < conv->nfft; ++i) {
+        C_MUL(buf[i], spectrum[i], kernel[i]);
+        buf[i].i = -buf[i].i;
+    }
+    kiss_fft(conv, buf, spectrum);
+    return dc;
+}
+
+static void kf_bfly_rader(kiss_fft_cpx *Fout, size_t fstride, const kiss_fft_cfg st,
+        int m, kiss_fft_cfg conv, const kiss_fft_cpx *kernel,
+        kiss_fft_cpx *buf, kiss_fft_cpx *spectrum)
+{
+    const int len = conv->nfft;
+    const unsigned char *output_map = (const unsigned char *)(st->twiddles + st->nfft);
+    const unsigned char *input_map = output_map + len*sizeof(uint16_t);
+    int i, u;
+
+    for (u = 0; u < m; ++u) {
+        const size_t phase = u*fstride;
+        const kiss_fft_cpx first = Fout[u];
+        kiss_fft_cpx dc;
+        for (i = 0; i < len; ++i) {
+            const int j = kf_rader_index(input_map, i);
+            const kiss_fft_cpx sample = Fout[j*m + u];
+            if (phase)
+                C_MUL(buf[i], sample, st->twiddles[j*phase]);
+            else
+                buf[i] = sample;
+        }
+        dc = kf_convolve(buf, spectrum, kernel, conv);
+        C_ADD(Fout[u], first, dc);
+        for (i = 0; i < len; ++i) {
+            const int j = kf_rader_index(output_map, i);
+            Fout[j*m + u].r = first.r + spectrum[i].r;
+            Fout[j*m + u].i = first.i - spectrum[i].i;
+        }
+    }
+}
+
 /* Each call owns its work buffers. A single immutable plan may be shared by
  * concurrent transforms and by the OpenMP branches of one transform. */
-static int kf_bfly_bluestein(kiss_fft_cpx *Fout, size_t fstride,
+static int kf_bfly_convolution(kiss_fft_cpx *Fout, size_t fstride,
         const kiss_fft_cfg st, int m, int radix)
 {
-    const int padded = st->factors[KF_BLUESTEIN_PADDED];
-    const size_t offset = kf_bluestein_state_offset(st->nfft, radix, padded);
+    const int padded = st->factors[KF_CONVOLUTION_PADDED];
+    const size_t offset = kf_convolution_state_offset(st->nfft, radix, padded);
     const kiss_fft_cfg conv = (kiss_fft_cfg)((char*)st + offset);
     const kiss_fft_cpx *chirp = st->twiddles + st->nfft;
     const kiss_fft_cpx *kernel = st->twiddles +
-        kf_bluestein_kernel_offset(st->nfft, radix, padded);
+        kf_convolution_kernel_offset(st->nfft, radix, padded);
     kiss_fft_cpx *buf = (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(2*(size_t)padded*sizeof(*buf));
     kiss_fft_cpx *spectrum;
     int i, u;
@@ -427,6 +529,11 @@ static int kf_bfly_bluestein(kiss_fft_cpx *Fout, size_t fstride,
     if (!buf)
         return 0;
     spectrum = buf + padded;
+    if (padded < radix) {
+        kf_bfly_rader(Fout, fstride, st, m, conv, kernel, buf, spectrum);
+        KISS_FFT_TMP_FREE(buf);
+        return 1;
+    }
 
     for (u = 0; u < m; ++u) {
         const size_t phase = u*fstride;
@@ -438,14 +545,7 @@ static int kf_bfly_bluestein(kiss_fft_cpx *Fout, size_t fstride,
             C_MUL(buf[i], value, chirp[i]);
         }
         memset(buf + radix, 0, (padded - radix)*sizeof(*buf));
-        kiss_fft(conv, buf, spectrum);
-
-        /* Use the same forward FFT for the inverse convolution. */
-        for (i = 0; i < padded; ++i) {
-            C_MUL(buf[i], spectrum[i], kernel[i]);
-            buf[i].i = -buf[i].i;
-        }
-        kiss_fft(conv, buf, spectrum);
+        kf_convolve(buf, spectrum, kernel, conv);
 
         for (i = 0; i < radix; ++i) {
             const kiss_fft_cpx value = { spectrum[i].r, -spectrum[i].i };
@@ -503,7 +603,7 @@ static void kf_init(kiss_fft_cfg st, int nfft, int inverse_fft, int twiddle_coun
  * twiddle step is (radix - 1) * fstride, and the stage uses m entries
  * from that sequence. Its final pointer increment can reach one past
  * the table, at (radix - 1) * padded / radix. */
-static int kf_bluestein_twiddle_count(int padded)
+static int kf_convolution_twiddle_count(int padded)
 {
     const int largest = padded % 5 == 0 ? 5 :
                         padded % 4 == 0 ? 4 :
@@ -511,9 +611,9 @@ static int kf_bluestein_twiddle_count(int padded)
     return padded - padded/largest;
 }
 
-static int kf_bluestein_size(int nfft, int radix, size_t *total)
+static int kf_convolution_size(int nfft, int radix, size_t *total)
 {
-    int endpoint, padded;
+    int padded;
     size_t coeffs, child_size;
 
     /* Leave headroom for the enclosing real or multidimensional plan. */
@@ -521,18 +621,11 @@ static int kf_bluestein_size(int nfft, int radix, size_t *total)
             (size_t)nfft > SIZE_MAX/(8*sizeof(kiss_fft_cpx)))
         return 0;
 
-    /* The endpoints at plus/minus (radix - 1) share a slot in the even
-     * kernel. Use the shorter FFT when it introduces a radix-5 leaf.
-     * Keep the power-of-two FFT for wider scalar types. */
-    endpoint = 2*radix - 2;
-    padded = kiss_fft_next_fast_size(endpoint + 1);
-    if (endpoint % 5 == 0 && padded % 5 != 0 &&
-            (sizeof(kiss_fft_scalar) == sizeof(float) || (padded & (padded - 1))) &&
-            kiss_fft_next_fast_size(endpoint) == endpoint)
-        padded = endpoint;
-    coeffs = kf_bluestein_kernel_offset(nfft, radix, padded) + padded;
+    padded = kf_rader_eligible(radix) ? radix - 1 :
+             kiss_fft_next_fast_size(2*radix - 1);
+    coeffs = kf_convolution_kernel_offset(nfft, radix, padded) + padded;
     child_size = sizeof(struct kiss_fft_state) +
-        (kf_bluestein_twiddle_count(padded) - 1)*sizeof(kiss_fft_cpx);
+        (kf_convolution_twiddle_count(padded) - 1)*sizeof(kiss_fft_cpx);
 
 #ifdef KISS_FFT_USE_ALLOCA
     if (2*(size_t)padded*sizeof(kiss_fft_cpx) > 64*1024)
@@ -541,28 +634,50 @@ static int kf_bluestein_size(int nfft, int radix, size_t *total)
     if (coeffs > (SIZE_MAX - child_size - 2*sizeof(struct kiss_fft_state))/
                  sizeof(kiss_fft_cpx))
         return 0;
-    *total = kf_bluestein_state_offset(nfft, radix, padded) + child_size;
+    *total = kf_convolution_state_offset(nfft, radix, padded) + child_size;
     return padded;
 }
 
-static void kf_init_bluestein(kiss_fft_cfg st, int nfft, int inverse_fft,
+static void kf_init_convolution(kiss_fft_cfg st, int nfft, int inverse_fft,
         int radix, int padded)
 {
-    const size_t offset = kf_bluestein_state_offset(nfft, radix, padded);
+    const size_t offset = kf_convolution_state_offset(nfft, radix, padded);
     const double phase = (inverse_fft ? -kf_pi : kf_pi) / radix;
     const kiss_fft_scalar norm = (kiss_fft_scalar)1 / padded;
     kiss_fft_cfg conv = (kiss_fft_cfg)((char*)st + offset);
     kiss_fft_cpx *initial = st->twiddles;
     kiss_fft_cpx *chirp = initial + nfft;
-    kiss_fft_cpx *kernel = initial + kf_bluestein_kernel_offset(nfft, radix, padded);
+    kiss_fft_cpx *kernel = initial + kf_convolution_kernel_offset(nfft, radix, padded);
     int i;
 
-    st->factors[KF_BLUESTEIN_RADIX] = radix;
-    st->factors[KF_BLUESTEIN_PADDED] = padded;
-    conv->factors[KF_BLUESTEIN_RADIX] = 0;
-    conv->factors[KF_BLUESTEIN_PADDED] = -1; /* Keep inner convolution FFTs serial. */
+    st->factors[KF_CONVOLUTION_RADIX] = radix;
+    st->factors[KF_CONVOLUTION_PADDED] = padded;
+    conv->factors[KF_CONVOLUTION_RADIX] = 0;
+    conv->factors[KF_CONVOLUTION_PADDED] = -1; /* Keep inner convolution FFTs serial. */
     kf_factor(padded, conv->factors);
-    kf_init(conv, padded, 0, kf_bluestein_twiddle_count(padded));
+    kf_init(conv, padded, 0, kf_convolution_twiddle_count(padded));
+
+    if (padded < radix) {
+        const int generator = kf_rader_generator(radix);
+        unsigned char *output_map = (unsigned char *)chirp;
+        unsigned char *input_map = output_map + padded*sizeof(uint16_t);
+        const double step = -2*phase;
+        int j = 1;
+
+        /* Inverse powers give the output order and the kernel coefficients.
+         * The input uses those powers in reverse cyclic order. */
+        for (i = 0; i < padded; ++i) {
+            const double angle = step*j;
+            kf_rader_set_index(output_map, i, j);
+            kf_rader_set_index(input_map, i ? padded - i : 0, j);
+            kf_cexp(initial + i, angle);
+            j = (int)((uint64_t)j*generator % radix);
+        }
+        kiss_fft(conv, initial, kernel);
+        for (i = 0; i < padded; ++i)
+            C_MULBYSCALAR(kernel[i], norm);
+        return;
+    }
 
     /* Borrow the outer tables while building the plan. This keeps setup
      * allocation-free when the caller supplies the plan buffer. */
@@ -608,7 +723,7 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     int factors[2*MAXFACTORS];
     const int *end = kf_factor(nfft, factors);
     const int radix = end[-2];
-    int padded = kf_bluestein_size(nfft, radix, &memneeded);
+    int padded = kf_convolution_size(nfft, radix, &memneeded);
 #endif
 
     if ( lenmem==NULL ) {
@@ -627,10 +742,10 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     if (st) {
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
         memcpy(st->factors, factors, (end - factors)*sizeof(*factors));
-        st->factors[KF_BLUESTEIN_RADIX] = 0;
-        st->factors[KF_BLUESTEIN_PADDED] = 0;
+        st->factors[KF_CONVOLUTION_RADIX] = 0;
+        st->factors[KF_CONVOLUTION_PADDED] = 0;
         if (padded)
-            kf_init_bluestein(st, nfft, inverse_fft, radix, padded);
+            kf_init_convolution(st, nfft, inverse_fft, radix, padded);
 #else
         kf_factor(nfft, st->factors);
 #endif
