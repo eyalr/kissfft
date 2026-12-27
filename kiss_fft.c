@@ -202,7 +202,14 @@ static void kf_bfly_generic(
     kiss_fft_cpx t;
     int Norig = st->nfft;
 
+#ifndef KISS_FFT_USE_ALLOCA
+    /* Small unsupported radices recur at the leaves of mixed-radix FFTs. */
+    kiss_fft_cpx scratch_local[16];
+    kiss_fft_cpx * scratch = p <= (int)(sizeof(scratch_local) / sizeof(*scratch_local))
+        ? scratch_local : (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(sizeof(kiss_fft_cpx)*p);
+#else
     kiss_fft_cpx * scratch = (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(sizeof(kiss_fft_cpx)*p);
+#endif
     if (scratch == NULL){
         KISS_FFT_ERROR("Memory allocation failed.");
         return;
@@ -229,7 +236,10 @@ static void kf_bfly_generic(
             k += m;
         }
     }
-    KISS_FFT_TMP_FREE(scratch);
+#ifndef KISS_FFT_USE_ALLOCA
+    if (scratch != scratch_local)
+        KISS_FFT_TMP_FREE(scratch);
+#endif
 }
 
 static

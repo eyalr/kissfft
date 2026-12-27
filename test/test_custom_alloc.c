@@ -249,17 +249,28 @@ static void test_harness(void)
     }
 }
 
-static void test_kiss_fft(void)
+static void test_kiss_fft(int radix)
 {
-    kiss_fft_cpx in[7], out[7];
+    kiss_fft_cpx in[17], out[17];
     kiss_fft_cfg cfg;
 
     memset(in, 0, sizeof(in));
     begin_scenario();
-    cfg = kiss_fft_alloc(7, 0, NULL, NULL); /* prime size: generic butterfly uses a temp buffer */
+    cfg = kiss_fft_alloc(radix, 0, NULL, NULL);
     expect_wrapper_alloc("kiss_fft_alloc");
     if (cfg != NULL) {
+        int before_fft = n_wrapper_alloc;
+        int expected = 0;
+#ifndef KISS_FFT_USE_ALLOCA
+        /* Radix 7 uses local scratch; radix 17 still uses the allocator. */
+        expected = radix == 17;
+#endif
         kiss_fft(cfg, in, out);
+        if (n_wrapper_alloc - before_fft != expected) {
+            printf("FAIL: radix %d FFT allocated %d temporary buffers; expected %d\n",
+                   radix, n_wrapper_alloc - before_fft, expected);
+            ++failures;
+        }
         kiss_fft(cfg, in, in); /* "in-place" also uses a temp buffer */
     }
     kiss_fft_free(cfg);
@@ -331,7 +342,8 @@ static void test_kfc(void)
 int main(void)
 {
     test_harness();
-    test_kiss_fft();
+    test_kiss_fft(7);
+    test_kiss_fft(17);
     test_kiss_fftr();
     test_kiss_fftnd();
     test_kiss_fftndr();
