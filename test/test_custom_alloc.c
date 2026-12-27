@@ -291,17 +291,20 @@ static void test_kiss_fft(int radix)
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
 enum { LARGE_RADIX = 683 };
 
-static void check_bluestein_impulse(kiss_fft_cfg cfg)
+static void check_bluestein_impulse(kiss_fft_cfg cfg, int n)
 {
     kiss_fft_cpx in[LARGE_RADIX] = {{0, 0}}, out[LARGE_RADIX];
     int i;
 
-    in[3].r = 1;
+    in[0].r = 0.5;
+    in[n - 1].r = 0.75;
     kiss_fft(cfg, in, out);
-    for (i = 0; i < LARGE_RADIX; ++i) {
-        const double angle = -6*acos(-1.0)*i/LARGE_RADIX;
-        if (!(fabs(out[i].r - cos(angle)) < 2e-6 &&
-              fabs(out[i].i - sin(angle)) < 2e-6)) {
+    for (i = 0; i < n; ++i) {
+        const double angle = 2*acos(-1.0)*i/n;
+        const double expected_re = 0.5 + 0.75*cos(angle);
+        const double expected_im = 0.75*sin(angle);
+        if (!(fabs(out[i].r - expected_re) < 2e-6 &&
+              fabs(out[i].i - expected_im) < 2e-6)) {
             printf("FAIL: large-radix FFT impulse response at bin %d\n", i);
             ++failures;
             break;
@@ -309,34 +312,38 @@ static void check_bluestein_impulse(kiss_fft_cfg cfg)
     }
 }
 
-static void test_bluestein(void)
+static void test_bluestein(int n, int padded)
 {
     size_t size = 0, len;
     void *mem;
     kiss_fft_cfg cfg;
 
     begin_scenario();
-    kiss_fft_alloc(LARGE_RADIX, 0, NULL, &size);
+    kiss_fft_alloc(n, 0, NULL, &size);
     mem = real_malloc(size);
     if (!mem) {
         ++failures;
         return;
     }
     len = size - 1;
-    if (kiss_fft_alloc(LARGE_RADIX, 0, mem, &len) || len != size) {
+    if (kiss_fft_alloc(n, 0, mem, &len) || len != size) {
         printf("FAIL: large-radix FFT did not report its full plan size\n");
         ++failures;
     }
-    cfg = kiss_fft_alloc(LARGE_RADIX, 0, mem, &len);
+    cfg = kiss_fft_alloc(n, 0, mem, &len);
     if (cfg != mem || n_wrapper_alloc) {
         printf("FAIL: large-radix FFT allocated outside its supplied plan buffer\n");
         ++failures;
     } else {
-        check_bluestein_impulse(cfg);
+        if (cfg->factors[KF_BLUESTEIN_PADDED] != padded) {
+            printf("FAIL: large-radix FFT selected the wrong convolution length\n");
+            ++failures;
+        }
+        check_bluestein_impulse(cfg, n);
 #ifndef KISS_FFT_USE_ALLOCA
-        max_alloc = LARGE_RADIX*sizeof(kiss_fft_cpx);
+        max_alloc = n*sizeof(kiss_fft_cpx);
         n_rejected = 0;
-        check_bluestein_impulse(cfg);
+        check_bluestein_impulse(cfg, n);
         if (n_rejected != 1) {
             printf("FAIL: did not exercise the large-radix scratch fallback\n");
             ++failures;
@@ -350,16 +357,35 @@ static void test_bluestein(void)
     begin_scenario();
     max_alloc = size - 1;
     n_rejected = 0;
-    cfg = kiss_fft_alloc(LARGE_RADIX, 0, NULL, NULL);
+    cfg = kiss_fft_alloc(n, 0, NULL, NULL);
     if (n_rejected != 1 || !cfg) {
         printf("FAIL: did not exercise the large-radix plan allocation fallback\n");
         ++failures;
     } else {
-        check_bluestein_impulse(cfg);
+        check_bluestein_impulse(cfg, n);
     }
     max_alloc = (size_t)-1;
     kiss_fft_free(cfg);
     end_scenario("large-radix plan allocation fallback");
+}
+
+static void test_bluestein_power_of_two(void)
+{
+#ifdef KISS_FFT_USE_ALLOCA
+    const int padded = 0; /* Both convolution lengths exceed the stack cap. */
+#else
+    const int padded = sizeof(kiss_fft_scalar) == sizeof(float) ? 8100 : 8192;
+#endif
+    kiss_fft_cfg cfg;
+
+    begin_scenario();
+    cfg = kiss_fft_alloc(4051, 0, NULL, NULL);
+    if (!cfg || cfg->factors[KF_BLUESTEIN_PADDED] != padded) {
+        printf("FAIL: large-radix FFT selected the wrong padding near a power of two\n");
+        ++failures;
+    }
+    kiss_fft_free(cfg);
+    end_scenario("large-radix power-of-two padding");
 }
 #endif
 
@@ -431,7 +457,10 @@ int main(void)
     test_kiss_fft(7);
     test_kiss_fft(17);
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
-    test_bluestein();
+    test_bluestein(257, 540); /* Retain the radix-5 leaf. */
+    test_bluestein(271, 540); /* Shorter convolution shares the endpoints. */
+    test_bluestein(LARGE_RADIX, 1440);
+    test_bluestein_power_of_two();
 #endif
     test_kiss_fftr();
     test_kiss_fftnd();

@@ -488,20 +488,32 @@ int *kf_factor(int n,int * facbuf)
 
 static const double kf_pi = 3.141592653589793238462643383279502884197169399375105820974944;
 
-static void kf_init(kiss_fft_cfg st, int nfft, int inverse_fft)
+static void kf_init(kiss_fft_cfg st, int nfft, int inverse_fft, int twiddle_count)
 {
     const double phase = inverse_fft ? 2*kf_pi : -2*kf_pi;
     int i;
     st->nfft = nfft;
     st->inverse = inverse_fft;
-    for (i = 0; i < nfft; ++i)
+    for (i = 0; i < twiddle_count; ++i)
         kf_cexp(st->twiddles + i, phase*i / nfft);
 }
 
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
+/* For a smooth FFT stage, fstride * radix * m == padded. The greatest
+ * twiddle step is (radix - 1) * fstride, and the stage uses m entries
+ * from that sequence. Its final pointer increment can reach one past
+ * the table, at (radix - 1) * padded / radix. */
+static int kf_bluestein_twiddle_count(int padded)
+{
+    const int largest = padded % 5 == 0 ? 5 :
+                        padded % 4 == 0 ? 4 :
+                        padded % 3 == 0 ? 3 : 2;
+    return padded - padded/largest;
+}
+
 static int kf_bluestein_size(int nfft, int radix, size_t *total)
 {
-    int padded;
+    int endpoint, padded;
     size_t coeffs, child_size;
 
     /* Leave headroom for the enclosing real or multidimensional plan. */
@@ -509,10 +521,18 @@ static int kf_bluestein_size(int nfft, int radix, size_t *total)
             (size_t)nfft > SIZE_MAX/(8*sizeof(kiss_fft_cpx)))
         return 0;
 
-    padded = kiss_fft_next_fast_size(2*radix - 1);
+    /* The endpoints at plus/minus (radix - 1) share a slot in the even
+     * kernel. Use the shorter FFT when it introduces a radix-5 leaf.
+     * Keep the power-of-two FFT for wider scalar types. */
+    endpoint = 2*radix - 2;
+    padded = kiss_fft_next_fast_size(endpoint + 1);
+    if (endpoint % 5 == 0 && padded % 5 != 0 &&
+            (sizeof(kiss_fft_scalar) == sizeof(float) || (padded & (padded - 1))) &&
+            kiss_fft_next_fast_size(endpoint) == endpoint)
+        padded = endpoint;
     coeffs = kf_bluestein_kernel_offset(nfft, radix, padded) + padded;
     child_size = sizeof(struct kiss_fft_state) +
-        (padded - 1)*sizeof(kiss_fft_cpx);
+        (kf_bluestein_twiddle_count(padded) - 1)*sizeof(kiss_fft_cpx);
 
 #ifdef KISS_FFT_USE_ALLOCA
     if (2*(size_t)padded*sizeof(kiss_fft_cpx) > 64*1024)
@@ -542,11 +562,12 @@ static void kf_init_bluestein(kiss_fft_cfg st, int nfft, int inverse_fft,
     conv->factors[KF_BLUESTEIN_RADIX] = 0;
     conv->factors[KF_BLUESTEIN_PADDED] = -1; /* Keep inner convolution FFTs serial. */
     kf_factor(padded, conv->factors);
-    kf_init(conv, padded, 0);
+    kf_init(conv, padded, 0, kf_bluestein_twiddle_count(padded));
 
     /* Borrow the outer tables while building the plan. This keeps setup
      * allocation-free when the caller supplies the plan buffer. */
-    memset(initial + radix, 0, (padded - 2*radix + 1)*sizeof(*initial));
+    if (padded >= 2*radix - 1)
+        memset(initial + radix, 0, (padded - 2*radix + 1)*sizeof(*initial));
     for (i = 0; i < radix; ++i) {
         const double angle = phase*((int64_t)i*i % (2*radix));
         kf_cexp(initial + i, angle);
@@ -613,7 +634,7 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
 #else
         kf_factor(nfft, st->factors);
 #endif
-        kf_init(st, nfft, inverse_fft);
+        kf_init(st, nfft, inverse_fft, nfft);
     }
     return st;
 }
