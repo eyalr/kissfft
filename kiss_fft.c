@@ -188,6 +188,64 @@ static void kf_bfly5(
     }
 }
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+/* A small odd radix has conjugate coefficients for opposing outputs.
+ * Reuse each complementary input pair's sum and difference. */
+static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
+        const kiss_fft_cfg st, int m, int p)
+{
+    const kiss_fft_cpx *tw = st->twiddles;
+    const size_t step = fstride*m;
+    const int half = p/2;
+    kiss_fft_cpx roots[13];
+    int j, k, u;
+
+    for (j = 1; j <= half; ++j) {
+        roots[j] = tw[j*step];
+        roots[p - j].r = roots[j].r;
+        roots[p - j].i = -roots[j].i;
+    }
+    for (u = 0; u < m; ++u, ++Fout) {
+        const kiss_fft_cpx dc = *Fout;
+        const size_t phase = u*fstride;
+        kiss_fft_cpx sum[6], diff[6];
+        for (j = 1; j <= half; ++j) {
+            kiss_fft_cpx first, second;
+            if (phase) {
+                C_MUL(first, Fout[j*m], tw[j*phase]);
+                C_MUL(second, Fout[(p - j)*m], tw[(p - j)*phase]);
+            } else {
+                first = Fout[j*m];
+                second = Fout[(p - j)*m];
+            }
+            C_ADD(sum[j - 1], first, second);
+            C_SUB(diff[j - 1], first, second);
+            C_ADDTO(*Fout, sum[j - 1]);
+        }
+
+        for (k = 1; k <= half; ++k) {
+            kiss_fft_cpx even = dc;
+            kiss_fft_cpx odd = { 0, 0 };
+            int idx = k;
+            for (j = 0; j < half; ++j) {
+                const kiss_fft_cpx w = roots[idx];
+                even.r += w.r*sum[j].r;
+                even.i += w.r*sum[j].i;
+                odd.r += w.i*diff[j].i;
+                odd.i += w.i*diff[j].r;
+                idx += k;
+                if (idx >= p)
+                    idx -= p;
+            }
+            Fout[k*m].r = even.r - odd.r;
+            Fout[k*m].i = even.i + odd.i;
+            Fout[(p - k)*m].r = even.r + odd.r;
+            Fout[(p - k)*m].i = even.i - odd.i;
+        }
+    }
+}
+#endif
+
 /* perform the butterfly for one stage of a mixed radix FFT */
 static void kf_bfly_generic(
         kiss_fft_cpx * Fout,
@@ -201,14 +259,25 @@ static void kf_bfly_generic(
     kiss_fft_cpx * twiddles = st->twiddles;
     kiss_fft_cpx t;
     int Norig = st->nfft;
-
 #ifndef KISS_FFT_USE_ALLOCA
     /* Small unsupported radices recur at the leaves of mixed-radix FFTs. */
     kiss_fft_cpx scratch_local[16];
-    kiss_fft_cpx * scratch = p <= (int)(sizeof(scratch_local) / sizeof(*scratch_local))
+#endif
+    kiss_fft_cpx *scratch;
+
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+    switch (p) {
+        case 7: kf_bfly_small_odd(Fout, fstride, st, m, 7); return;
+        case 11: kf_bfly_small_odd(Fout, fstride, st, m, 11); return;
+        case 13: kf_bfly_small_odd(Fout, fstride, st, m, 13); return;
+    }
+#endif
+
+#ifndef KISS_FFT_USE_ALLOCA
+    scratch = p <= (int)(sizeof(scratch_local) / sizeof(*scratch_local))
         ? scratch_local : (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(sizeof(kiss_fft_cpx)*p);
 #else
-    kiss_fft_cpx * scratch = (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(sizeof(kiss_fft_cpx)*p);
+    scratch = (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC(sizeof(kiss_fft_cpx)*p);
 #endif
     if (scratch == NULL){
         KISS_FFT_ERROR("Memory allocation failed.");
