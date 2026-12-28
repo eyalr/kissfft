@@ -18,6 +18,10 @@
 #include "kiss_fft_log.h"
 #include <limits.h>
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD) && !defined(KISS_FFT_COMPACT)
+#define KISS_FFT_FAST_RADICES
+#endif
+
 #define MAXFACTORS 32
 /* e.g. an fft of length 128 has 4 factors
  as far as kissfft is concerned

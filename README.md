@@ -114,6 +114,11 @@ Both Make and CMake builds are easily configurable:
    building tests is done separately by 'make testall' or 'make testsingle', so
    no specific setting is required.
 
+ - `KISSFFT_COMPACT=1` (Make) or `-DKISSFFT_COMPACT=ON` (CMake) reduces
+   scalar floating-point code size. Radices above 5 use generic butterflies,
+   which can take much longer for large prime sizes. The option defaults to
+   off. For direct compiler builds, define `KISS_FFT_COMPACT`.
+
  - `KISSFFT_TOOLS=0` (for Make) or `-DKISSFFT_TOOLS=OFF` (for CMake) builds kissfft
     without command-line tools like 'fastconv'. By default the tools are built.
 

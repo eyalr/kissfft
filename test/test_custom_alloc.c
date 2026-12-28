@@ -61,7 +61,7 @@ static int n_foreign_free = 0;     /* KISS_FFT_FREE on a block KISS_FFT_MALLOC d
 static int n_unknown_free = 0;     /* free of a pointer nobody allocated */
 
 static int failures = 0;
-#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+#ifdef KISS_FFT_FAST_RADICES
 static size_t max_alloc = (size_t)-1;
 static size_t reject_size;
 static size_t last_alloc;
@@ -109,7 +109,7 @@ static void *test_malloc(size_t n)
 {
     char *raw;
     void *user;
-#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+#ifdef KISS_FFT_FAST_RADICES
     if (n > max_alloc || (reject_size && n == reject_size)) {
         if (n == reject_size)
             reject_size = 0;
@@ -293,7 +293,7 @@ static void test_kiss_fft(int radix)
     end_scenario("kiss_fft");
 }
 
-#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+#ifdef KISS_FFT_FAST_RADICES
 enum { LARGE_RADIX = 769 };
 
 static void check_convolution_impulse(kiss_fft_cfg cfg, int n)
@@ -466,7 +466,7 @@ int main(void)
     test_harness();
     test_kiss_fft(7);
     test_kiss_fft(17);
-#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+#ifdef KISS_FFT_FAST_RADICES
     test_convolution(257, 256);
     test_convolution(641, 640);
     test_convolution(769, 768);

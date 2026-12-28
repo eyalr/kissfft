@@ -45,6 +45,7 @@ set(KISSFFT_DATATYPE "float" CACHE STRING "Principal datatype of kissfft: double
 
 # Additional options
 
+option(KISSFFT_COMPACT "Use generic butterflies for scalar radices above 5 to reduce code size" OFF)
 option(KISSFFT_OPENMP "Build kissfft with OpenMP support" OFF)
 option(KISSFFT_PKGCONFIG "Build pkg-config files" ON)
 option(KISSFFT_STATIC "Build kissfft as static (ON) or shared library (OFF)" OFF)
@@ -228,6 +229,10 @@ endif()
 
 if(KISSFFT_USE_ALLOCA)
     list(APPEND KISSFFT_COMPILE_DEFINITIONS KISS_FFT_USE_ALLOCA)
+endif()
+
+if(KISSFFT_COMPACT)
+    list(APPEND KISSFFT_COMPILE_DEFINITIONS KISS_FFT_COMPACT)
 endif()
 
 # Set library name, version, soversion and aliases

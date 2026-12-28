@@ -33,6 +33,7 @@ export KISSFFT_DATATYPE ?= float
 
 export KISSFFT_OPENMP ?= 0
 export KISSFFT_STATIC ?= 0
+export KISSFFT_COMPACT ?= 0
 export KISSFFT_TOOLS ?= 1
 export KISSFFT_USE_ALLOCA ?= 0
 
@@ -149,6 +150,10 @@ endif
 
 ifneq ($(KISSFFT_STATIC), 1)
 	TYPEFLAGS += -DKISS_FFT_SHARED
+endif
+
+ifeq ($(KISSFFT_COMPACT), 1)
+	TYPEFLAGS += -DKISS_FFT_COMPACT
 endif
 
 ifeq ($(KISSFFT_USE_ALLOCA), 1)
