@@ -59,6 +59,79 @@ static inline kiss_fft_cpx kf_mul_zero_phase(kiss_fft_cpx value, kiss_fft_scalar
 }
 #endif
 
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+/* Keep the real and imaginary parts of a column in one vector. */
+typedef kiss_fft_scalar kf_radix_pair
+    __attribute__((vector_size(2*sizeof(kiss_fft_scalar))));
+
+static inline kf_radix_pair kf_radix_load(const kiss_fft_cpx *src)
+{
+    kf_radix_pair x;
+    memcpy(&x, src, sizeof(x));
+    return x;
+}
+
+static inline kf_radix_pair kf_radix_swap(kf_radix_pair x)
+{
+    return __builtin_shufflevector(x, x, 1, 0);
+}
+
+static inline kf_radix_pair kf_radix_mul(kf_radix_pair x, const kiss_fft_cpx *tw)
+{
+    const kf_radix_pair real = {tw->r, tw->r};
+    const kf_radix_pair imag = {-tw->i, tw->i};
+    return x*real + kf_radix_swap(x)*imag;
+}
+
+static inline kf_radix_pair kf_radix_mul_zero(kf_radix_pair x, kf_radix_pair imag)
+{
+    return x + kf_radix_swap(x)*imag;
+}
+
+static inline void kf_radix_store(kiss_fft_cpx *dst, kf_radix_pair x)
+{
+    memcpy(dst, &x, sizeof(x));
+}
+
+
+
+static inline void kf_bfly4_packed(kiss_fft_cpx *out, size_t step, kiss_fft_cfg st, size_t m)
+{
+    const kiss_fft_cpx *tw1 = st->twiddles;
+    const kiss_fft_cpx *tw2 = tw1, *tw3 = tw1;
+    const kiss_fft_scalar sign = st->inverse ? -1 : 1;
+    const kf_radix_pair signs = {sign, -sign};
+    const kf_radix_pair imag = {-tw1->i, tw1->i};
+    const size_t m2 = 2*m, m3 = 3*m;
+    size_t k = m;
+    do {
+        kf_radix_pair a = kf_radix_load(out + m);
+        kf_radix_pair b = kf_radix_load(out + m2);
+        kf_radix_pair c = kf_radix_load(out + m3);
+        if (k == m) {
+            a = kf_radix_mul_zero(a, imag);
+            b = kf_radix_mul_zero(b, imag);
+            c = kf_radix_mul_zero(c, imag);
+        } else {
+            a = kf_radix_mul(a, tw1);
+            b = kf_radix_mul(b, tw2);
+            c = kf_radix_mul(c, tw3);
+        }
+        const kf_radix_pair x = kf_radix_load(out);
+        const kf_radix_pair outer = x + b, inner = a + c;
+        const kf_radix_pair mid = x - b, odd = kf_radix_swap(a - c)*signs;
+        kf_radix_store(out, outer + inner);
+        kf_radix_store(out + m, mid + odd);
+        kf_radix_store(out + m2, outer - inner);
+        kf_radix_store(out + m3, mid - odd);
+        ++out;
+        tw1 += step;
+        tw2 += 2*step;
+        tw3 += 3*step;
+    } while (--k);
+}
+#endif
+
 static void kf_bfly4(
         kiss_fft_cpx * Fout,
         const size_t fstride,
@@ -66,6 +139,14 @@ static void kf_bfly4(
         const size_t m
         )
 {
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+    if (sizeof(kiss_fft_scalar) == sizeof(double) &&
+            sizeof(kiss_fft_cpx) == 2*sizeof(double)) {
+        kf_bfly4_packed(Fout, fstride, st, m);
+        return;
+    }
+#endif
+
     kiss_fft_cpx *tw1,*tw2,*tw3;
     kiss_fft_cpx scratch[6];
     size_t k=m;
@@ -113,6 +194,33 @@ static void kf_bfly4(
     }while(--k);
 }
 
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+static inline void kf_bfly3_packed(kiss_fft_cpx *out, size_t step, kiss_fft_cfg st, size_t m)
+{
+    const kiss_fft_cpx *tw1 = st->twiddles;
+    const kiss_fft_cpx *tw2 = tw1;
+    const kiss_fft_scalar sine = tw1[step*m].i;
+    const kf_radix_pair signs = {-sine, sine};
+    const size_t m2 = 2*m;
+    size_t k = m;
+
+    do {
+        const kf_radix_pair a = kf_radix_mul(kf_radix_load(out + m), tw1);
+        const kf_radix_pair b = kf_radix_mul(kf_radix_load(out + m2), tw2);
+        const kf_radix_pair x = kf_radix_load(out);
+        const kf_radix_pair sum = a + b;
+        const kf_radix_pair odd = kf_radix_swap(a - b)*signs;
+        const kf_radix_pair mid = x - (kiss_fft_scalar)0.5*sum;
+        kf_radix_store(out, x + sum);
+        kf_radix_store(out + m, mid + odd);
+        kf_radix_store(out + m2, mid - odd);
+        ++out;
+        tw1 += step;
+        tw2 += 2*step;
+    } while (--k);
+}
+#endif
+
 /* The output columns and the plan twiddles occupy disjoint ranges. */
 static void kf_bfly3(
          kiss_fft_cpx *KF_RESTRICT Fout,
@@ -121,6 +229,14 @@ static void kf_bfly3(
          size_t m
          )
 {
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+    if (sizeof(kiss_fft_scalar) == sizeof(double) &&
+            sizeof(kiss_fft_cpx) == 2*sizeof(double)) {
+        kf_bfly3_packed(Fout, fstride, st, m);
+        return;
+    }
+#endif
+
      size_t k=m;
      const size_t m2 = 2*m;
      kiss_fft_cpx *tw1,*tw2;
@@ -213,6 +329,48 @@ static void kf_bfly3(
      }while(--k);
 }
 
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+static inline void kf_bfly5_packed(kiss_fft_cpx *Fout, unsigned step,
+        kiss_fft_cfg st, int m)
+{
+    const kiss_fft_cpx *tw = st->twiddles;
+    const kiss_fft_cpx a = tw[m*step], b = tw[2*m*step];
+    const kf_radix_pair ai = {a.i, -a.i}, bi = {b.i, -b.i};
+    unsigned phase = 0;
+    int u;
+
+    for (u = 0; u < m; ++u, phase += step, ++Fout) {
+        const kf_radix_pair dc = kf_radix_load(Fout);
+        kf_radix_pair b1, b2, b3, b4;
+        if (!phase) {
+            const kf_radix_pair imag = {-tw->i, tw->i};
+            b1 = kf_radix_mul_zero(kf_radix_load(Fout + m), imag);
+            b2 = kf_radix_mul_zero(kf_radix_load(Fout + 2*m), imag);
+            b3 = kf_radix_mul_zero(kf_radix_load(Fout + 3*m), imag);
+            b4 = kf_radix_mul_zero(kf_radix_load(Fout + 4*m), imag);
+        } else {
+            b1 = kf_radix_mul(kf_radix_load(Fout + m), tw + phase);
+            b2 = kf_radix_mul(kf_radix_load(Fout + 2*m), tw + 2*phase);
+            b3 = kf_radix_mul(kf_radix_load(Fout + 3*m), tw + 3*phase);
+            b4 = kf_radix_mul(kf_radix_load(Fout + 4*m), tw + 4*phase);
+        }
+        const kf_radix_pair outer = b1 + b4, inner = b2 + b3;
+        const kf_radix_pair outer_diff = kf_radix_swap(b1 - b4);
+        const kf_radix_pair inner_diff = kf_radix_swap(b2 - b3);
+        const kf_radix_pair center1 = dc + a.r*outer + b.r*inner;
+        const kf_radix_pair center2 = dc + b.r*outer + a.r*inner;
+        const kf_radix_pair odd1 = ai*outer_diff + bi*inner_diff;
+        const kf_radix_pair odd2 = ai*inner_diff - bi*outer_diff;
+
+        kf_radix_store(Fout, dc + outer + inner);
+        kf_radix_store(Fout + m, center1 - odd1);
+        kf_radix_store(Fout + 2*m, center2 + odd2);
+        kf_radix_store(Fout + 3*m, center2 - odd2);
+        kf_radix_store(Fout + 4*m, center1 + odd1);
+    }
+}
+#endif
+
 static void kf_bfly5(
         kiss_fft_cpx * Fout,
         const size_t fstride,
@@ -220,6 +378,15 @@ static void kf_bfly5(
         int m
         )
 {
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+    if ((sizeof(kiss_fft_scalar) == sizeof(float) ||
+            sizeof(kiss_fft_scalar) == sizeof(double)) &&
+            sizeof(kiss_fft_cpx) == 2*sizeof(kiss_fft_scalar)) {
+        kf_bfly5_packed(Fout, (unsigned)fstride, st, m);
+        return;
+    }
+#endif
+
     kiss_fft_cpx *Fout0,*Fout1,*Fout2,*Fout3,*Fout4;
     int u;
     /* A radix-5 stage satisfies 5*m*fstride == st->nfft.
@@ -296,6 +463,31 @@ static void kf_bfly5(
 
 #ifdef KISS_FFT_FAST_RADICES
 #if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+/* Row k-1 contains (k*j) % p for j=1 through p/2. The roots
+ * themselves come from the plan, including exact conjugate pairs. */
+static const unsigned char kf_odd_grids[3][6][6] = {
+    {
+        { 1, 2, 3 },
+        { 2, 4, 6 },
+        { 3, 6, 2 },
+    },
+    {
+        { 1, 2, 3, 4, 5 },
+        { 2, 4, 6, 8, 10 },
+        { 3, 6, 9, 1, 4 },
+        { 4, 8, 1, 5, 9 },
+        { 5, 10, 4, 9, 3 },
+    },
+    {
+        { 1, 2, 3, 4, 5, 6 },
+        { 2, 4, 6, 8, 10, 12 },
+        { 3, 6, 9, 12, 2, 5 },
+        { 4, 8, 12, 3, 7, 11 },
+        { 5, 10, 2, 7, 12, 4 },
+        { 6, 12, 5, 11, 4, 10 },
+    },
+};
+
 /* Accumulate the even real/imaginary and odd real/imaginary sums
  * together. Fast-math permits the shared dot product's reordered additions. */
 typedef kiss_fft_scalar kf_odd_vector
@@ -367,32 +559,8 @@ __attribute__((always_inline))
 static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
         const kiss_fft_cfg st, int m, int p, int leaf)
 {
-    /* Row k-1 contains (k*j) % p for j=1 through p/2. The roots
-     * themselves come from the plan, including exact conjugate pairs. */
-    static const unsigned char grids[3][6][6] = {
-        {
-            { 1, 2, 3 },
-            { 2, 4, 6 },
-            { 3, 6, 2 },
-        },
-        {
-            { 1, 2, 3, 4, 5 },
-            { 2, 4, 6, 8, 10 },
-            { 3, 6, 9, 1, 4 },
-            { 4, 8, 1, 5, 9 },
-            { 5, 10, 4, 9, 3 },
-        },
-        {
-            { 1, 2, 3, 4, 5, 6 },
-            { 2, 4, 6, 8, 10, 12 },
-            { 3, 6, 9, 12, 2, 5 },
-            { 4, 8, 12, 3, 7, 11 },
-            { 5, 10, 2, 7, 12, 4 },
-            { 6, 12, 5, 11, 4, 10 },
-        },
-    };
     const int half = p/2;
-    const unsigned char (*grid)[6] = grids[p == 7 ? 0 : p == 11 ? 1 : 2];
+    const unsigned char (*grid)[6] = kf_odd_grids[p == 7 ? 0 : p == 11 ? 1 : 2];
     const kiss_fft_cpx *tw = st->twiddles;
     const size_t step = fstride*m;
     /* Active grid entries use roots 1 through p-1 and pairs 0 through half-1. */
@@ -498,7 +666,109 @@ static void kf_bfly_small_odd_fast(kiss_fft_cpx *out, size_t fstride,
     kf_bfly_small_odd_body(out, fstride, st, m, p, 0);
 }
 
+/* Keep the cosine and sine accumulators in separate SSE2 registers. */
+typedef kiss_fft_scalar kf_odd_double_vector
+    __attribute__((vector_size(2*sizeof(kiss_fft_scalar))));
+
+static inline kf_odd_double_vector kf_odd_load(const kiss_fft_cpx *point)
+{
+    kf_odd_double_vector value;
+    memcpy(&value, point, sizeof(value));
+    return value;
+}
+
+static inline kf_odd_double_vector kf_odd_twiddle(kf_odd_double_vector value,
+        const kiss_fft_cpx *tw)
+{
+    const kf_odd_double_vector cosine = {tw->r, tw->r};
+    const kf_odd_double_vector sine = {-tw->i, tw->i};
+    const kf_odd_double_vector swap = {value[1], value[0]};
+    return value*cosine + swap*sine;
+}
+
+#if __GNUC__ >= 12
+__attribute__((noinline, optimize("no-unswitch-loops", "no-version-loops-for-strides")))
+#else
+__attribute__((noinline, optimize("no-unswitch-loops")))
 #endif
+static void kf_bfly_small_odd_double(kiss_fft_cpx *out, size_t fstride,
+        const kiss_fft_cfg st, int m, int p)
+{
+    const int half = p/2;
+    const unsigned char (*grid)[6] = kf_odd_grids[p == 7 ? 0 : p == 11 ? 1 : 2];
+    const kiss_fft_cpx *tw = st->twiddles;
+    const size_t step = fstride*m;
+    /* Each active grid entry is a root index from 1 through p - 1. */
+    kf_odd_double_vector cosines[13], sines[13];
+#if __GNUC__ >= 8
+#pragma GCC unroll 1
+#endif
+    for (int j = 1; j <= half; ++j) {
+        const kiss_fft_cpx root = tw[j*step];
+        const kf_odd_double_vector cosine = {root.r, root.r};
+        const kf_odd_double_vector sine = {-root.i, root.i};
+        cosines[j] = cosine;
+        cosines[p - j] = cosine;
+        sines[j] = sine;
+        sines[p - j] = -sine;
+    }
+    /* p*m*fstride == st->nfft bounds phase and its multiples. */
+    unsigned phase = 0;
+    for (int u = 0; u < m; ++u, ++out, phase += (unsigned)fstride) {
+        const kf_odd_double_vector dc = kf_odd_load(out);
+        kf_odd_double_vector sum = dc, sums[6], diffs[6];
+        const kiss_fft_cpx *lo = out + m, *hi = out + (p - 1)*m;
+        const kiss_fft_cpx *lo_tw = tw + phase, *hi_tw = tw + (p - 1)*phase;
+#if __GNUC__ >= 8
+#pragma GCC unroll 1
+#endif
+        for (int j = 0; j < half; ++j) {
+            kf_odd_double_vector x = kf_odd_load(lo), y = kf_odd_load(hi);
+            if (phase) {
+                x = kf_odd_twiddle(x, lo_tw);
+                y = kf_odd_twiddle(y, hi_tw);
+            }
+            const kf_odd_double_vector diff = x - y;
+            const kf_odd_double_vector swap = {diff[1], diff[0]};
+            sums[j] = x + y;
+            diffs[j] = swap;
+            sum += sums[j];
+            lo += m;
+            hi -= m;
+            lo_tw += phase;
+            hi_tw -= phase;
+        }
+        memcpy(out, &sum, sizeof(sum));
+#if __GNUC__ >= 8
+#pragma GCC unroll 1
+#endif
+        for (int k = 0; k < half; ++k) {
+            kf_odd_double_vector even = dc, odd = {0, 0};
+            const unsigned char *row = grid[k];
+            even += cosines[row[0]] * sums[0];
+            odd += sines[row[0]] * diffs[0];
+            even += cosines[row[1]] * sums[1];
+            odd += sines[row[1]] * diffs[1];
+            even += cosines[row[2]] * sums[2];
+            odd += sines[row[2]] * diffs[2];
+            if (half > 3) {
+                even += cosines[row[3]] * sums[3];
+                odd += sines[row[3]] * diffs[3];
+                even += cosines[row[4]] * sums[4];
+                odd += sines[row[4]] * diffs[4];
+                if (half == 6) {
+                    even += cosines[row[5]] * sums[5];
+                    odd += sines[row[5]] * diffs[5];
+                }
+            }
+            const kf_odd_double_vector pos = even + odd, neg = even - odd;
+            memcpy(out + (k + 1)*m, &pos, sizeof(pos));
+            memcpy(out + (p - k - 1)*m, &neg, sizeof(neg));
+        }
+    }
+}
+
+#else
 
 /* A small odd radix has conjugate coefficients for opposing outputs.
  * Reuse each complementary input pair's sum and difference. */
@@ -591,6 +861,7 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
     }
 }
 #endif
+#endif
 
 #ifdef KISS_FFT_FAST_RADICES
 /* A 32-bit length has at most 19 stages: at most one radix 2, and
@@ -635,7 +906,6 @@ static void kf_bfly_generic(
 
 #ifdef KISS_FFT_FAST_RADICES
 #if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
-    /* Four float lanes fit one SSE register. Keep the scalar double path. */
     if (sizeof(kiss_fft_scalar) == sizeof(float)) {
         /* A single radix-7 column specializes the common dot product. */
         if (p == 7 && m == 1) {
@@ -646,15 +916,14 @@ static void kf_bfly_generic(
             kf_bfly_small_odd_fast(Fout, fstride, st, m, p);
             return;
         }
-    } else
-#endif
-    {
-        switch (p) {
-            case 7: kf_bfly_small_odd(Fout, fstride, st, m, 7); return;
-            case 11: kf_bfly_small_odd(Fout, fstride, st, m, 11); return;
-            case 13: kf_bfly_small_odd(Fout, fstride, st, m, 13); return;
-        }
     }
+#else
+    switch (p) {
+        case 7: kf_bfly_small_odd(Fout, fstride, st, m, 7); return;
+        case 11: kf_bfly_small_odd(Fout, fstride, st, m, 11); return;
+        case 13: kf_bfly_small_odd(Fout, fstride, st, m, 13); return;
+    }
+#endif
     if (p == st->factors[KF_CONVOLUTION_RADIX] &&
             (m != 1 || st->factors[KF_CONVOLUTION_PADDED] >= p) &&
             kf_bfly_convolution(Fout, NULL, fstride, st, m, p))
@@ -768,7 +1037,16 @@ void kf_work(
         case 3: kf_bfly3(Fout,fstride,st,m); break;
         case 4: kf_bfly4(Fout,fstride,st,m); break;
         case 5: kf_bfly5(Fout,fstride,st,m); break;
-        default: kf_bfly_generic(Fout,fstride,st,m,p); break;
+        default:
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+            /* Dispatch these stages before entering the generic butterfly. */
+            if (sizeof(kiss_fft_scalar) != sizeof(float) &&
+                    (p == 7 || p == 11 || p == 13))
+                kf_bfly_small_odd_double(Fout, fstride, st, m, p);
+            else
+#endif
+                kf_bfly_generic(Fout,fstride,st,m,p);
+            break;
     }
 }
 
