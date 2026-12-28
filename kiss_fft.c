@@ -160,6 +160,15 @@ static void kf_bfly5(
 {
     kiss_fft_cpx *Fout0,*Fout1,*Fout2,*Fout3,*Fout4;
     int u;
+    /* A radix-5 stage satisfies 5*m*fstride == st->nfft.
+     * The narrower phase avoids expensive unused SIMD lanes in GCC builds. */
+#ifdef KF_GCC_SPEED_PATHS
+    const unsigned step = (unsigned)fstride;
+    unsigned phase = 0;
+#else
+    const size_t step = fstride;
+    size_t phase = 0;
+#endif
     kiss_fft_cpx scratch[13];
     kiss_fft_cpx * twiddles = st->twiddles;
     kiss_fft_cpx *tw;
@@ -174,7 +183,7 @@ static void kf_bfly5(
     Fout4=Fout0+4*m;
 
     tw=st->twiddles;
-    for ( u=0; u<m; ++u ) {
+    for (u = 0; u < m; ++u, phase += step) {
         C_FIXDIV( *Fout0,5); C_FIXDIV( *Fout1,5); C_FIXDIV( *Fout2,5); C_FIXDIV( *Fout3,5); C_FIXDIV( *Fout4,5);
         scratch[0] = *Fout0;
 
@@ -188,10 +197,10 @@ static void kf_bfly5(
         } else
 #endif
         {
-            C_MUL(scratch[1] ,*Fout1, tw[u*fstride]);
-            C_MUL(scratch[2] ,*Fout2, tw[2*u*fstride]);
-            C_MUL(scratch[3] ,*Fout3, tw[3*u*fstride]);
-            C_MUL(scratch[4] ,*Fout4, tw[4*u*fstride]);
+            C_MUL(scratch[1] ,*Fout1, tw[phase]);
+            C_MUL(scratch[2] ,*Fout2, tw[2*phase]);
+            C_MUL(scratch[3] ,*Fout3, tw[3*phase]);
+            C_MUL(scratch[4] ,*Fout4, tw[4*phase]);
         }
 
         C_ADD( scratch[7],scratch[1],scratch[4]);
@@ -538,6 +547,31 @@ static kiss_fft_cpx kf_convolve(kiss_fft_cpx *KF_RESTRICT buf, kiss_fft_cpx *spe
     return dc;
 }
 
+static inline void kf_bluestein_gather(kiss_fft_cpx *KF_RESTRICT buf,
+        const kiss_fft_cpx *src, const kiss_fft_cpx *chirp,
+        const kiss_fft_cpx *twiddles, int radix, int stride, size_t phase)
+{
+    int i;
+    for (i = 0; i < radix; ++i) {
+        const kiss_fft_cpx sample = src[i*stride];
+        kiss_fft_cpx value = sample;
+        if (phase)
+            C_MUL(value, sample, twiddles[i*phase]);
+        C_MUL(buf[i], value, chirp[i]);
+    }
+}
+
+static inline void kf_bluestein_scatter(kiss_fft_cpx *KF_RESTRICT out,
+        const kiss_fft_cpx *spectrum, const kiss_fft_cpx *chirp,
+        int radix, int stride)
+{
+    int i;
+    for (i = 0; i < radix; ++i) {
+        const kiss_fft_cpx value = { spectrum[i].r, -spectrum[i].i };
+        C_MUL(out[i*stride], value, chirp[i]);
+    }
+}
+
 #undef KF_RESTRICT
 
 static inline void kf_rader_scatter(kiss_fft_cpx *out, int stride,
@@ -576,7 +610,6 @@ static int kf_bfly_convolution(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
     for (u = 0; u < m; ++u) {
         const size_t phase = u*stride;
         const kiss_fft_cpx *src = input ? input : Fout + u;
-        const kiss_fft_cpx first = src[0];
         kiss_fft_cpx dc;
 
         if (padded < radix) {
@@ -595,13 +628,8 @@ static int kf_bfly_convolution(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
                     buf[i] = src[kf_rader_index(map, padded - i)*input_stride];
             }
         } else {
-            for (i = 0; i < radix; ++i) {
-                const kiss_fft_cpx sample = Fout[i*m + u];
-                kiss_fft_cpx value = sample;
-                if (phase)
-                    C_MUL(value, sample, st->twiddles[i*phase]);
-                C_MUL(buf[i], value, chirp[i]);
-            }
+            /* Bluestein uses two temporary planes disjoint from Fout and the plan. */
+            kf_bluestein_gather(buf, Fout + u, chirp, st->twiddles, radix, m, phase);
             memset(buf + radix, 0, (padded - radix)*sizeof(*buf));
         }
 
@@ -609,16 +637,14 @@ static int kf_bfly_convolution(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
 
         if (padded < radix) {
             const unsigned char *map = (const unsigned char *)chirp;
+            const kiss_fft_cpx first = src[0];
             C_ADD(Fout[u], first, dc);
             if (m == 1)
                 kf_rader_scatter(Fout, 1, spectrum, map, padded, first);
             else
                 kf_rader_scatter(Fout + u, m, spectrum, map, padded, first);
         } else {
-            for (i = 0; i < radix; ++i) {
-                const kiss_fft_cpx value = { spectrum[i].r, -spectrum[i].i };
-                C_MUL(Fout[i*m + u], value, chirp[i]);
-            }
+            kf_bluestein_scatter(Fout + u, spectrum, chirp, radix, m);
         }
     }
     KISS_FFT_TMP_FREE(work);
