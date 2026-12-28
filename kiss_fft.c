@@ -12,6 +12,12 @@
  fixed or floating point complex numbers.  It also delares the kf_ internal functions.
  */
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#define KF_RESTRICT restrict
+#else
+#define KF_RESTRICT
+#endif
+
 static void kf_bfly2(
         kiss_fft_cpx * Fout,
         const size_t fstride,
@@ -107,8 +113,9 @@ static void kf_bfly4(
     }while(--k);
 }
 
+/* The output columns and the plan twiddles occupy disjoint ranges. */
 static void kf_bfly3(
-         kiss_fft_cpx * Fout,
+         kiss_fft_cpx *KF_RESTRICT Fout,
          const size_t fstride,
          const kiss_fft_cfg st,
          size_t m
@@ -124,6 +131,7 @@ static void kf_bfly3(
      tw1=tw2=st->twiddles;
 
      do{
+         kiss_fft_cpx center;
          C_FIXDIV(*Fout,3); C_FIXDIV(Fout[m],3); C_FIXDIV(Fout[m2],3);
 
          C_MUL(scratch[1],Fout[m] , *tw1);
@@ -134,18 +142,18 @@ static void kf_bfly3(
          tw1 += fstride;
          tw2 += fstride*2;
 
-         Fout[m].r = Fout->r - HALF_OF(scratch[3].r);
-         Fout[m].i = Fout->i - HALF_OF(scratch[3].i);
+         center.r = Fout->r - HALF_OF(scratch[3].r);
+         center.i = Fout->i - HALF_OF(scratch[3].i);
 
          C_MULBYSCALAR( scratch[0] , epi3.i );
 
          C_ADDTO(*Fout,scratch[3]);
 
-         Fout[m2].r = Fout[m].r + scratch[0].i;
-         Fout[m2].i = Fout[m].i - scratch[0].r;
+         Fout[m2].r = center.r + scratch[0].i;
+         Fout[m2].i = center.i - scratch[0].r;
 
-         Fout[m].r -= scratch[0].i;
-         Fout[m].i += scratch[0].r;
+         Fout[m].r = center.r - scratch[0].i;
+         Fout[m].i = center.i + scratch[0].r;
 
          ++Fout;
      }while(--k);
@@ -405,19 +413,9 @@ void kf_work(
 #       pragma omp parallel for
         for (k=0;k<p;++k)
             kf_work( Fout +k*m, f+ fstride*in_stride*k,fstride*p,in_stride,factors,st);
-        // all threads have joined by this point
-
-        switch (p) {
-            case 2: kf_bfly2(Fout,fstride,st,m); break;
-            case 3: kf_bfly3(Fout,fstride,st,m); break;
-            case 4: kf_bfly4(Fout,fstride,st,m); break;
-            case 5: kf_bfly5(Fout,fstride,st,m); break;
-            default: kf_bfly_generic(Fout,fstride,st,m,p); break;
-        }
-        return;
-    }
+        /* Recombine below after all threads have joined. */
+    } else
 #endif
-
     if (m==1) {
 #ifdef KISS_FFT_FAST_RADICES
         if (p >= 257 && p == st->factors[KF_CONVOLUTION_RADIX] &&
@@ -522,12 +520,6 @@ static size_t kf_convolution_state_offset(size_t coeffs)
     return KISS_FFT_PACK_SIZE_UP(sizeof(struct kiss_fft_state) +
                                 (coeffs - 1)*sizeof(kiss_fft_cpx));
 }
-
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
-#define KF_RESTRICT restrict
-#else
-#define KF_RESTRICT
-#endif
 
 /* The writable work planes and the kernel occupy disjoint ranges. */
 static kiss_fft_cpx kf_convolve(kiss_fft_cpx *KF_RESTRICT buf, kiss_fft_cpx *spectrum,
