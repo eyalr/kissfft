@@ -1467,14 +1467,26 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     if (nfft <= 0 || (size_t)nfft >= (SIZE_MAX - 2*sizeof(struct kiss_fft_state))/sizeof(kiss_fft_cpx))
         return NULL;
 
-    size_t memneeded = KISS_FFT_ALIGN_SIZE_UP(sizeof(struct kiss_fft_state)
-        + sizeof(kiss_fft_cpx)*(nfft-1)); /* twiddle factors*/
-
 #ifdef KISS_FFT_FAST_RADICES
-    const size_t direct_size = memneeded;
     int factors[2*MAXFACTORS];
     const int *end = kf_factor(nfft, factors);
     const int radix = end[-2];
+    /* Smooth stages advance twiddle pointers at most to (p-1)*nfft/p.
+     * Bound p by 4 or 5 and round up so that the last pointer may be one
+     * past the table. Generic butterflies can use the full table. */
+    int twiddle_count = nfft;
+    if (sizeof(kiss_fft_scalar) == sizeof(float) && radix <= 5) {
+        const int bound = radix == 5 ? 5 : 4;
+        twiddle_count -= nfft / bound;
+    }
+#else
+    const int twiddle_count = nfft;
+#endif
+    size_t memneeded = KISS_FFT_ALIGN_SIZE_UP(sizeof(struct kiss_fft_state)
+        + sizeof(kiss_fft_cpx)*(twiddle_count-1));
+
+#ifdef KISS_FFT_FAST_RADICES
+    const size_t direct_size = memneeded;
     size_t kernel_offset;
     int padded = kf_convolution_size(nfft, radix, &memneeded, &kernel_offset);
 #endif
@@ -1503,9 +1515,9 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
         kf_factor(nfft, st->factors);
 #endif
 #ifdef KF_GCC_SPEED_PATHS
-        kf_init(st, nfft, inverse_fft, padded && nfft == radix && padded < radix ? 0 : nfft);
+        kf_init(st, nfft, inverse_fft, padded && nfft == radix && padded < radix ? 0 : twiddle_count);
 #else
-        kf_init(st, nfft, inverse_fft, nfft);
+        kf_init(st, nfft, inverse_fft, twiddle_count);
 #endif
     }
     return st;

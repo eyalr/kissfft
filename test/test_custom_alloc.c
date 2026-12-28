@@ -296,7 +296,7 @@ static void test_kiss_fft(int radix)
 #ifdef KISS_FFT_FAST_RADICES
 enum { LARGE_RADIX = 769 };
 
-static void check_convolution_impulse(kiss_fft_cfg cfg, int n)
+static void check_fft_impulse(kiss_fft_cfg cfg, int n)
 {
     kiss_fft_cpx in[LARGE_RADIX] = {{0, 0}}, out[LARGE_RADIX];
     int i;
@@ -310,11 +310,32 @@ static void check_convolution_impulse(kiss_fft_cfg cfg, int n)
         const double expected_im = 0.75*sin(angle);
         if (!(fabs(out[i].r - expected_re) < 2e-6 &&
               fabs(out[i].i - expected_im) < 2e-6)) {
-            printf("FAIL: large-radix FFT impulse response at bin %d\n", i);
+            printf("FAIL: %d-point FFT impulse response at bin %d\n", n, i);
             ++failures;
             break;
         }
     }
+}
+
+static void test_smooth_plan(int n)
+{
+    const size_t full = sizeof(struct kiss_fft_state) + (n - 1)*sizeof(kiss_fft_cpx);
+    size_t size = 0;
+
+    begin_scenario();
+    kiss_fft_alloc(n, 0, NULL, &size);
+    void *mem = size ? real_malloc(size) : NULL;
+    size_t len = size ? size - 1 : 0;
+    if (!mem || (sizeof(kiss_fft_scalar) == sizeof(float) && size >= full) ||
+            kiss_fft_alloc(n, 0, mem, &len) || len != size ||
+            kiss_fft_alloc(n, 0, mem, &len) != mem || n_wrapper_alloc) {
+        printf("FAIL: %d-point FFT caller plan size\n", n);
+        ++failures;
+    } else {
+        check_fft_impulse(mem, n);
+    }
+    real_free(mem);
+    end_scenario("smooth caller plan");
 }
 
 static void test_convolution(int n, int padded)
@@ -344,7 +365,7 @@ static void test_convolution(int n, int padded)
             printf("FAIL: large-radix FFT selected the wrong convolution length\n");
             ++failures;
         }
-        check_convolution_impulse(cfg, n);
+        check_fft_impulse(cfg, n);
 #ifndef KISS_FFT_USE_ALLOCA
         const size_t scratch = (padded < n ? padded : 2*padded)*sizeof(kiss_fft_cpx);
         if (last_alloc != scratch) {
@@ -353,7 +374,7 @@ static void test_convolution(int n, int padded)
         }
         reject_size = scratch;
         n_rejected = 0;
-        check_convolution_impulse(cfg, n);
+        check_fft_impulse(cfg, n);
         if (n_rejected != 1 || last_alloc != n*sizeof(kiss_fft_cpx)) {
             printf("FAIL: did not exercise the large-radix scratch fallback\n");
             ++failures;
@@ -372,7 +393,7 @@ static void test_convolution(int n, int padded)
         printf("FAIL: did not exercise the large-radix plan allocation fallback\n");
         ++failures;
     } else {
-        check_convolution_impulse(cfg, n);
+        check_fft_impulse(cfg, n);
     }
     max_alloc = (size_t)-1;
     kiss_fft_free(cfg);
@@ -467,6 +488,8 @@ int main(void)
     test_kiss_fft(7);
     test_kiss_fft(17);
 #ifdef KISS_FFT_FAST_RADICES
+    test_smooth_plan(60);
+    test_smooth_plan(256);
     test_convolution(257, 256);
     test_convolution(641, 640);
     test_convolution(769, 768);
