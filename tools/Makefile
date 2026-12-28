@@ -53,6 +53,13 @@ endif
 all: $(FFTUTIL) $(FASTFILT) $(FASTFILTREAL) $(PSDPNG)
 #	$(DUMPHDR)
 
+ifeq ($(KISSFFT_PARTFIR),1)
+all: partfir-$(KISSFFT_DATATYPE)
+
+partfir-$(KISSFFT_DATATYPE): partfir.c kiss_partfir.c kiss_partfir.h
+	$(CC) -o $@ $(CFLAGS) -I.. $(TYPEFLAGS) partfir.c kiss_partfir.c -L.. -l$(KISSFFTLIB_SHORTNAME) -lm
+endif
+
 #
 # Individual tool make rules
 #
@@ -98,4 +105,4 @@ endif
 #
 
 clean:
-	rm -f *~ fft fft-* fastconv fastconv-* fastconvr fastconvr-* psdpng psdpng-* _test_library_dummy _test_library_dummy.c
+	rm -f *~ fft fft-* fastconv fastconv-* fastconvr fastconvr-* psdpng psdpng-* partfir-float _test_library_dummy _test_library_dummy.c

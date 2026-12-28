@@ -26,6 +26,12 @@ export KFVER_PATCH = 0
 #
 
 export KISSFFT_DATATYPE ?= float
+export KISSFFT_PARTFIR ?= 0
+ifeq ($(KISSFFT_PARTFIR),1)
+ifneq ($(KISSFFT_DATATYPE),float)
+$(error KISSFFT_PARTFIR requires KISSFFT_DATATYPE=float)
+endif
+endif
 
 #
 # Default options

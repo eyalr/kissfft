@@ -113,6 +113,13 @@ endif
 
 all: $(BENCHKISS) $(SELFTEST) $(BENCHFFTW) $(TESTREAL) $(TESTSIZEVAL) $(TESTNDRALLOC) $(TESTNDALIGN) $(TESTCUSTOMALLOC) $(TESTKFC) $(TESTFASTFILT)
 
+ifeq ($(KISSFFT_PARTFIR),1)
+all: tpartfir-float
+
+tpartfir-float: test_partfir.c ../tools/kiss_partfir.c ../tools/kiss_partfir.h
+	$(CC) -o $@ $(CFLAGS) $(TYPEFLAGS) test_partfir.c ../tools/kiss_partfir.c -L.. -l$(KISSFFTLIB_SHORTNAME) -lm
+endif
+
 #
 # Individual test make rules
 #
@@ -192,6 +199,9 @@ test: all
 ifeq "$(KISSFFT_DATATYPE)" "simd"
 	$(MAKE) testsse
 endif
+ifeq ($(KISSFFT_PARTFIR),1)
+	@LD_LIBRARY_PATH="$(LD_LIBRARY_PATH):.." ./tpartfir-float
+endif
 	@LD_LIBRARY_PATH="$(LD_LIBRARY_PATH):.." ./$(TESTKFC)
 	$(warning ======1d & 2-d complex fft self test (type= $(KISSFFT_DATATYPE) ))
 	@LD_LIBRARY_PATH="$(LD_LIBRARY_PATH):.." ./$(SELFTEST)
@@ -216,4 +226,4 @@ endif
 #
 
 clean:
-	rm -f *~ bm-* st-* tr-* tsizeval-* tndralloc-* tndalign-* tcustalloc-* kf-* tkfc-* ff-* fastfilt-* *.pyc *.pyo *.dat testcpp-* testsimd testsimd-* _test_library_dummy _test_library_dummy.c
+	rm -f *~ bm-* st-* tr-* tsizeval-* tndralloc-* tndalign-* tcustalloc-* kf-* tkfc-* ff-* fastfilt-* *.pyc *.pyo *.dat testcpp-* testsimd testsimd-* tpartfir-float _test_library_dummy _test_library_dummy.c
