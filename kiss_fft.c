@@ -19,20 +19,26 @@ static void kf_bfly2(
         int m
         )
 {
-    kiss_fft_cpx * Fout2;
-    kiss_fft_cpx * tw1 = st->twiddles;
+    const kiss_fft_cpx *tw1 = st->twiddles + (m - 1)*fstride;
+    kiss_fft_cpx *Fout2;
     kiss_fft_cpx t;
+
+    /* The columns are independent, so walk backwards to avoid duplicate
+     * loops for unit and non-unit twiddle strides. */
+    Fout += m - 1;
     Fout2 = Fout + m;
-    do{
+    for (;;) {
         C_FIXDIV(*Fout,2); C_FIXDIV(*Fout2,2);
 
         C_MUL (t,  *Fout2 , *tw1);
-        tw1 += fstride;
         C_SUB( *Fout2 ,  *Fout , t );
         C_ADDTO( *Fout ,  t );
-        ++Fout2;
-        ++Fout;
-    }while (--m);
+        if (--m == 0)
+            break;
+        --Fout2;
+        --Fout;
+        tw1 -= fstride;
+    }
 }
 
 #ifdef KISS_FFT_FAST_RADICES
@@ -508,7 +514,14 @@ static size_t kf_convolution_state_offset(size_t coeffs)
                                 (coeffs - 1)*sizeof(kiss_fft_cpx));
 }
 
-static kiss_fft_cpx kf_convolve(kiss_fft_cpx *buf, kiss_fft_cpx *spectrum,
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#define KF_RESTRICT restrict
+#else
+#define KF_RESTRICT
+#endif
+
+/* The writable work planes and the kernel occupy disjoint ranges. */
+static kiss_fft_cpx kf_convolve(kiss_fft_cpx *KF_RESTRICT buf, kiss_fft_cpx *spectrum,
         const kiss_fft_cpx *kernel, kiss_fft_cfg conv)
 {
     int i;
@@ -518,20 +531,14 @@ static kiss_fft_cpx kf_convolve(kiss_fft_cpx *buf, kiss_fft_cpx *spectrum,
     dc = spectrum[0];
     /* Conjugate before and after the second forward FFT to invert it. */
     for (i = 0; i < conv->nfft; ++i) {
-#ifdef __clang__
-        /* Clang emits a smaller loop when writing directly to the buffer. */
         C_MUL(buf[i], spectrum[i], kernel[i]);
         buf[i].i = -buf[i].i;
-#else
-        kiss_fft_cpx product;
-        C_MUL(product, spectrum[i], kernel[i]);
-        product.i = -product.i;
-        buf[i] = product;
-#endif
     }
     kiss_fft(conv, buf, spectrum);
     return dc;
 }
+
+#undef KF_RESTRICT
 
 static inline void kf_rader_scatter(kiss_fft_cpx *out, int stride,
         const kiss_fft_cpx *spectrum, const unsigned char *map, int len,
