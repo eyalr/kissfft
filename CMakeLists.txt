@@ -47,7 +47,6 @@ set(KISSFFT_DATATYPE "float" CACHE STRING "Principal datatype of kissfft: double
 
 option(KISSFFT_COMPACT "Use generic butterflies for scalar radices above 5 to reduce code size" OFF)
 option(KISSFFT_OPENMP "Build kissfft with OpenMP support" OFF)
-option(KISSFFT_PARTFIR "Build the optional float partitioned FIR sample" OFF)
 option(KISSFFT_PKGCONFIG "Build pkg-config files" ON)
 option(KISSFFT_STATIC "Build kissfft as static (ON) or shared library (OFF)" OFF)
 option(KISSFFT_TEST "Build kissfft tests" ON)
@@ -380,13 +379,6 @@ endif()
 
 if(KISSFFT_TOOLS)
     add_subdirectory(tools)
-endif()
-
-if(KISSFFT_PARTFIR)
-    if(NOT KISSFFT_DATATYPE STREQUAL "float")
-        message(FATAL_ERROR "KISSFFT_PARTFIR requires KISSFFT_DATATYPE=float")
-    endif()
-    add_kissfft_executable(partfir tools/partfir.c tools/kiss_partfir.c)
 endif()
 
 #

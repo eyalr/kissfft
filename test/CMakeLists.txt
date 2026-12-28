@@ -55,10 +55,6 @@ add_kissfft_test_executable(tndalign test_nd_alignment.c)
 # unity build: compiles the library sources itself with KISS_FFT_MALLOC/FREE overridden
 add_kissfft_test_executable(tcustalloc test_custom_alloc.c)
 
-if(KISSFFT_PARTFIR)
-    add_kissfft_test_executable(tpartfir test_partfir.c ../tools/kiss_partfir.c)
-endif()
-
 add_kissfft_test_executable(next_fast_size next_fast_size.c)
 
 add_kissfft_test_executable(testcpp testcpp.cc)
@@ -78,10 +74,6 @@ if(KISSFFT_DATATYPE MATCHES "^simd$")
 endif()
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-if(KISSFFT_PARTFIR)
-    add_test(NAME partfir_cli
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_partfir_cli.py" $<TARGET_FILE:partfir>)
-endif()
 add_test(NAME testkiss.py COMMAND "${Python3_INTERPRETER}" "${CMAKE_CURRENT_SOURCE_DIR}/testkiss.py")
 list(APPEND TESTKISS_PY_ENV "KISSFFT_DATATYPE=${KISSFFT_DATATYPE}")
 list(APPEND TESTKISS_PY_ENV "KISSFFT_OPENMP=${KISSFFT_OPENMP}")
