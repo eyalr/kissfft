@@ -8,9 +8,21 @@
 
 #include <stdint.h>
 #include "_kiss_fft_guts.h"
-/* The guts header contains all the multiplication and addition macros that are defined for
- fixed or floating point complex numbers.  It also delares the kf_ internal functions.
- */
+
+/* Fast-math permits the reordered sums in the packed butterflies. The
+ * radix-3/4/5 variants also need GCC 12's __builtin_shufflevector. */
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+#  define KF_GCC_FAST_MATH
+#  if __GNUC__ >= 12
+#    define KF_GCC12_FAST_MATH
+#  endif
+#  if defined(__SSE2__)
+#    define KF_GCC_PACKED_ODD_RADICES
+#    if __GNUC__ >= 12
+#      define KF_GCC12_PACKED_RADICES
+#    endif
+#  endif
+#endif
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
 #define KF_RESTRICT restrict
@@ -59,8 +71,8 @@ static inline kiss_fft_cpx kf_mul_zero_phase(kiss_fft_cpx value, kiss_fft_scalar
 }
 #endif
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
-/* Keep the real and imaginary parts of a column in one vector. */
+#ifdef KF_GCC_PACKED_ODD_RADICES
+/* Copy one complex value into two lanes without assuming SIMD alignment. */
 typedef kiss_fft_scalar kf_radix_pair
     __attribute__((vector_size(2*sizeof(kiss_fft_scalar))));
 
@@ -71,6 +83,13 @@ static inline kf_radix_pair kf_radix_load(const kiss_fft_cpx *src)
     return x;
 }
 
+static inline void kf_radix_store(kiss_fft_cpx *dst, kf_radix_pair x)
+{
+    memcpy(dst, &x, sizeof(x));
+}
+#endif
+
+#ifdef KF_GCC12_PACKED_RADICES
 static inline kf_radix_pair kf_radix_swap(kf_radix_pair x)
 {
     return __builtin_shufflevector(x, x, 1, 0);
@@ -87,13 +106,6 @@ static inline kf_radix_pair kf_radix_mul_zero(kf_radix_pair x, kf_radix_pair ima
 {
     return x + kf_radix_swap(x)*imag;
 }
-
-static inline void kf_radix_store(kiss_fft_cpx *dst, kf_radix_pair x)
-{
-    memcpy(dst, &x, sizeof(x));
-}
-
-
 
 static inline void kf_bfly4_packed(kiss_fft_cpx *out, size_t step, kiss_fft_cfg st, size_t m)
 {
@@ -139,7 +151,7 @@ static void kf_bfly4(
         const size_t m
         )
 {
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+#ifdef KF_GCC12_PACKED_RADICES
     if (sizeof(kiss_fft_scalar) == sizeof(double) &&
             sizeof(kiss_fft_cpx) == 2*sizeof(double)) {
         kf_bfly4_packed(Fout, fstride, st, m);
@@ -194,7 +206,7 @@ static void kf_bfly4(
     }while(--k);
 }
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+#ifdef KF_GCC12_PACKED_RADICES
 static inline void kf_bfly3_packed(kiss_fft_cpx *out, size_t step, kiss_fft_cfg st, size_t m)
 {
     const kiss_fft_cpx *tw1 = st->twiddles;
@@ -229,7 +241,7 @@ static void kf_bfly3(
          size_t m
          )
 {
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+#ifdef KF_GCC12_PACKED_RADICES
     if (sizeof(kiss_fft_scalar) == sizeof(double) &&
             sizeof(kiss_fft_cpx) == 2*sizeof(double)) {
         kf_bfly3_packed(Fout, fstride, st, m);
@@ -246,7 +258,7 @@ static void kf_bfly3(
 
      tw1=tw2=st->twiddles;
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+#ifdef KF_GCC12_PACKED_RADICES
     if (sizeof(kiss_fft_scalar) == sizeof(float) &&
             sizeof(kiss_fft_cpx) == 2*sizeof(float)) {
         typedef kiss_fft_scalar kf_radix3_vector
@@ -329,7 +341,7 @@ static void kf_bfly3(
      }while(--k);
 }
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+#ifdef KF_GCC12_PACKED_RADICES
 static inline void kf_bfly5_packed(kiss_fft_cpx *Fout, unsigned step,
         kiss_fft_cfg st, int m)
 {
@@ -378,7 +390,7 @@ static void kf_bfly5(
         int m
         )
 {
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+#ifdef KF_GCC12_PACKED_RADICES
     if ((sizeof(kiss_fft_scalar) == sizeof(float) ||
             sizeof(kiss_fft_scalar) == sizeof(double)) &&
             sizeof(kiss_fft_cpx) == 2*sizeof(kiss_fft_scalar)) {
@@ -462,7 +474,7 @@ static void kf_bfly5(
 }
 
 #ifdef KISS_FFT_FAST_RADICES
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+#ifdef KF_GCC_PACKED_ODD_RADICES
 /* Row k-1 contains (k*j) % p for j=1 through p/2. The roots
  * themselves come from the plan, including exact conjugate pairs. */
 static const unsigned char kf_odd_grids[3][6][6] = {
@@ -488,8 +500,9 @@ static const unsigned char kf_odd_grids[3][6][6] = {
     },
 };
 
-/* Accumulate the even real/imaginary and odd real/imaginary sums
- * together. Fast-math permits the shared dot product's reordered additions. */
+/* For complementary inputs x and y, pack their sum s and difference d
+ * as [s.r, s.i, d.i, d.r]. Multiplying by [w.r, w.r, w.i, w.i] gives
+ * the even and odd contributions for the output pair k and p - k. */
 typedef kiss_fft_scalar kf_odd_vector
     __attribute__((vector_size(4*sizeof(kiss_fft_scalar))));
 typedef kiss_fft_scalar kf_odd_half_vector
@@ -565,7 +578,8 @@ static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
     const size_t step = fstride*m;
     /* Active grid entries use roots 1 through p-1 and pairs 0 through half-1. */
     kf_odd_vector roots[13];
-    /* Let GCC specialize the single radix-7 column fully. */
+    /* The radix-7 leaf has a fixed loop count. Allow GCC to unroll it
+     * while keeping one loop for all other columns and radices. */
     if (leaf) {
         for (int j = 1; j <= half; ++j)
             kf_odd_root(roots, tw, step, p, j);
@@ -666,26 +680,16 @@ static void kf_bfly_small_odd_fast(kiss_fft_cpx *out, size_t fstride,
     kf_bfly_small_odd_body(out, fstride, st, m, p, 0);
 }
 
-/* Keep the cosine and sine accumulators in separate SSE2 registers. */
-typedef kiss_fft_scalar kf_odd_double_vector
-    __attribute__((vector_size(2*sizeof(kiss_fft_scalar))));
-
-static inline kf_odd_double_vector kf_odd_load(const kiss_fft_cpx *point)
-{
-    kf_odd_double_vector value;
-    memcpy(&value, point, sizeof(value));
-    return value;
-}
-
-static inline kf_odd_double_vector kf_odd_twiddle(kf_odd_double_vector value,
+static inline kf_radix_pair kf_odd_twiddle(kf_radix_pair value,
         const kiss_fft_cpx *tw)
 {
-    const kf_odd_double_vector cosine = {tw->r, tw->r};
-    const kf_odd_double_vector sine = {-tw->i, tw->i};
-    const kf_odd_double_vector swap = {value[1], value[0]};
+    const kf_radix_pair cosine = {tw->r, tw->r};
+    const kf_radix_pair sine = {-tw->i, tw->i};
+    const kf_radix_pair swap = {value[1], value[0]};
     return value*cosine + swap*sine;
 }
 
+/* Keep the cosine and sine accumulators in separate SSE2 registers. */
 #if __GNUC__ >= 12
 __attribute__((noinline, optimize("no-unswitch-loops", "no-version-loops-for-strides")))
 #else
@@ -699,14 +703,14 @@ static void kf_bfly_small_odd_double(kiss_fft_cpx *out, size_t fstride,
     const kiss_fft_cpx *tw = st->twiddles;
     const size_t step = fstride*m;
     /* Each active grid entry is a root index from 1 through p - 1. */
-    kf_odd_double_vector cosines[13], sines[13];
+    kf_radix_pair cosines[13], sines[13];
 #if __GNUC__ >= 8
 #pragma GCC unroll 1
 #endif
     for (int j = 1; j <= half; ++j) {
         const kiss_fft_cpx root = tw[j*step];
-        const kf_odd_double_vector cosine = {root.r, root.r};
-        const kf_odd_double_vector sine = {-root.i, root.i};
+        const kf_radix_pair cosine = {root.r, root.r};
+        const kf_radix_pair sine = {-root.i, root.i};
         cosines[j] = cosine;
         cosines[p - j] = cosine;
         sines[j] = sine;
@@ -715,21 +719,21 @@ static void kf_bfly_small_odd_double(kiss_fft_cpx *out, size_t fstride,
     /* p*m*fstride == st->nfft bounds phase and its multiples. */
     unsigned phase = 0;
     for (int u = 0; u < m; ++u, ++out, phase += (unsigned)fstride) {
-        const kf_odd_double_vector dc = kf_odd_load(out);
-        kf_odd_double_vector sum = dc, sums[6], diffs[6];
+        const kf_radix_pair dc = kf_radix_load(out);
+        kf_radix_pair sum = dc, sums[6], diffs[6];
         const kiss_fft_cpx *lo = out + m, *hi = out + (p - 1)*m;
         const kiss_fft_cpx *lo_tw = tw + phase, *hi_tw = tw + (p - 1)*phase;
 #if __GNUC__ >= 8
 #pragma GCC unroll 1
 #endif
         for (int j = 0; j < half; ++j) {
-            kf_odd_double_vector x = kf_odd_load(lo), y = kf_odd_load(hi);
+            kf_radix_pair x = kf_radix_load(lo), y = kf_radix_load(hi);
             if (phase) {
                 x = kf_odd_twiddle(x, lo_tw);
                 y = kf_odd_twiddle(y, hi_tw);
             }
-            const kf_odd_double_vector diff = x - y;
-            const kf_odd_double_vector swap = {diff[1], diff[0]};
+            const kf_radix_pair diff = x - y;
+            const kf_radix_pair swap = {diff[1], diff[0]};
             sums[j] = x + y;
             diffs[j] = swap;
             sum += sums[j];
@@ -738,12 +742,12 @@ static void kf_bfly_small_odd_double(kiss_fft_cpx *out, size_t fstride,
             lo_tw += phase;
             hi_tw -= phase;
         }
-        memcpy(out, &sum, sizeof(sum));
+        kf_radix_store(out, sum);
 #if __GNUC__ >= 8
 #pragma GCC unroll 1
 #endif
         for (int k = 0; k < half; ++k) {
-            kf_odd_double_vector even = dc, odd = {0, 0};
+            kf_radix_pair even = dc, odd = {0, 0};
             const unsigned char *row = grid[k];
             even += cosines[row[0]] * sums[0];
             odd += sines[row[0]] * diffs[0];
@@ -761,9 +765,9 @@ static void kf_bfly_small_odd_double(kiss_fft_cpx *out, size_t fstride,
                     odd += sines[row[5]] * diffs[5];
                 }
             }
-            const kf_odd_double_vector pos = even + odd, neg = even - odd;
-            memcpy(out + (k + 1)*m, &pos, sizeof(pos));
-            memcpy(out + (p - k - 1)*m, &neg, sizeof(neg));
+            const kf_radix_pair pos = even + odd, neg = even - odd;
+            kf_radix_store(out + (k + 1)*m, pos);
+            kf_radix_store(out + (p - k - 1)*m, neg);
         }
     }
 }
@@ -780,7 +784,7 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
     const int half = p/2;
     /* Narrow induction saves code in GCC fast-math builds.
      * Since p*m*fstride == st->nfft, the phase and its multiples fit. */
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+#ifdef KF_GCC_FAST_MATH
     const unsigned phase_stride = (unsigned)fstride;
     unsigned phase = 0;
 #endif
@@ -792,7 +796,7 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
         roots[p - j].r = roots[j].r;
         roots[p - j].i = -roots[j].i;
     }
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+#ifdef KF_GCC_FAST_MATH
     for (u = 0; u < m; ++u, ++Fout, phase += phase_stride) {
 #else
     for (u = 0; u < m; ++u, ++Fout) {
@@ -815,7 +819,7 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
             C_ADDTO(*Fout, sum[j - 1]);
         }
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+#ifdef KF_GCC_FAST_MATH
         if (sizeof(kiss_fft_scalar) == sizeof(double) && p == 11) {
             static const unsigned char rows[5][5] = {
                 {1, 2, 3, 4, 5}, {2, 4, 6, 8, 10}, {3, 6, 9, 1, 4},
@@ -875,7 +879,7 @@ enum {
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 /* Keep the convolution phase cases in shared loops. */
 __attribute__((optimize("no-unswitch-loops")))
 #endif
@@ -884,7 +888,7 @@ static int kf_bfly_convolution(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
 #endif
 
 /* perform the butterfly for one stage of a mixed radix FFT */
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+#ifdef KF_GCC_PACKED_ODD_RADICES
 __attribute__((noinline))
 #endif
 static void kf_bfly_generic(
@@ -905,7 +909,7 @@ static void kf_bfly_generic(
     kiss_fft_cpx *scratch;
 
 #ifdef KISS_FFT_FAST_RADICES
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+#ifdef KF_GCC_PACKED_ODD_RADICES
     if (sizeof(kiss_fft_scalar) == sizeof(float)) {
         /* A single radix-7 column specializes the common dot product. */
         if (p == 7 && m == 1) {
@@ -970,7 +974,7 @@ static void kf_bfly_generic(
 #endif
 }
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 /* Reuse the butterfly loops across unit and non-unit twiddle strides. */
 __attribute__((optimize("no-version-loops-for-strides")))
 #endif
@@ -1038,7 +1042,7 @@ void kf_work(
         case 4: kf_bfly4(Fout,fstride,st,m); break;
         case 5: kf_bfly5(Fout,fstride,st,m); break;
         default:
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+#ifdef KF_GCC_PACKED_ODD_RADICES
             /* Dispatch these stages before entering the generic butterfly. */
             if (sizeof(kiss_fft_scalar) != sizeof(float) &&
                     (p == 7 || p == 11 || p == 13))
@@ -1054,7 +1058,7 @@ void kf_work(
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 __attribute__((optimize("Os")))
 #endif
 static int kf_is_smooth(int rest)
@@ -1069,7 +1073,7 @@ static int kf_is_smooth(int rest)
 }
 
 #ifdef KISS_FFT_FAST_RADICES
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 __attribute__((noinline))
 #endif
 static int kf_rader_mod_pow(int base, int exponent, int modulus)
@@ -1117,8 +1121,10 @@ static size_t kf_convolution_kernel_offset(int nfft, int radix, int padded)
     const size_t extra = padded < radix
         ? (((size_t)padded + 1)*sizeof(uint16_t) + sizeof(kiss_fft_cpx) - 1)/sizeof(kiss_fft_cpx)
         : (size_t)radix;
-    const size_t twiddle_and_chirp = (size_t)nfft + extra;
-    return twiddle_and_chirp > (size_t)padded ? twiddle_and_chirp : (size_t)padded;
+    /* The kernel spectrum starts beyond the final twiddles and map/chirp
+     * and beyond the scratch space used to build the kernel. */
+    const size_t tables_end = (size_t)nfft + extra;
+    return tables_end > (size_t)padded ? tables_end : (size_t)padded;
 }
 
 static size_t kf_convolution_state_offset(size_t coeffs)
@@ -1128,7 +1134,7 @@ static size_t kf_convolution_state_offset(size_t coeffs)
 }
 
 /* The writable work planes and the kernel occupy disjoint ranges. */
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 __attribute__((noinline))
 #endif
 static kiss_fft_cpx kf_convolve(kiss_fft_cpx *KF_RESTRICT buf, kiss_fft_cpx *spectrum,
@@ -1139,7 +1145,8 @@ static kiss_fft_cpx kf_convolve(kiss_fft_cpx *KF_RESTRICT buf, kiss_fft_cpx *spe
 
     kiss_fft(conv, buf, spectrum);
     dc = spectrum[0];
-    /* Conjugate before and after the second forward FFT to invert it. */
+    /* The scatter functions conjugate the second FFT's result to complete
+     * the inverse transform. The kernel already contains the 1/n scaling. */
     for (i = 0; i < conv->nfft; ++i) {
         C_MUL(buf[i], spectrum[i], kernel[i]);
         buf[i].i = -buf[i].i;
@@ -1153,7 +1160,7 @@ static inline void kf_bluestein_gather(kiss_fft_cpx *KF_RESTRICT buf,
         const kiss_fft_cpx *twiddles, int radix, int stride, size_t phase)
 {
     int i;
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
     if (phase) {
         for (i = 0; i < radix; ++i) {
             const kiss_fft_cpx sample = src[i*stride];
@@ -1446,7 +1453,7 @@ static void kf_init_convolution(kiss_fft_cfg st, int nfft, int inverse_fft,
  * The return value is a contiguous block of memory, allocated with malloc.  As such,
  * It can be freed with free(), rather than a kiss_fft-specific function.
  * */
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 static inline __attribute__((always_inline))
 kiss_fft_cfg kf_fft_alloc_impl(int nfft,int inverse_fft,void * mem,size_t * lenmem )
 #else
@@ -1504,7 +1511,7 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     return st;
 }
 
-#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+#ifdef KF_GCC12_FAST_MATH
 /* Keep float plan allocation compact without size-optimizing double setup. */
 __attribute__((optimize("Os")))
 static kiss_fft_cfg kf_fft_alloc_small(int nfft, int inverse_fft, void *mem, size_t *lenmem)
@@ -1519,7 +1526,6 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     return kf_fft_alloc_impl(nfft, inverse_fft, mem, lenmem);
 }
 #endif
-
 
 /* Keep stride and in-place dispatch shared by the public wrappers. */
 #if defined(__GNUC__)
@@ -1540,8 +1546,6 @@ void kiss_fft_stride(kiss_fft_cfg st,const kiss_fft_cpx *fin,kiss_fft_cpx *fout,
             KISS_FFT_ERROR("Memory allocation error.");
         return;
         }
-
-
 
         kf_work(tmpbuf,fin,1,in_stride, st->factors,st);
         memcpy(fout,tmpbuf,sizeof(kiss_fft_cpx)*st->nfft);
