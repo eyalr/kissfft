@@ -255,6 +255,11 @@ __attribute__((noinline))
 #endif
 static int kf_bfly_convolution(kiss_fft_cpx *Fout, size_t fstride,
         const kiss_fft_cfg st, int m, int radix);
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int kf_rader_leaf(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
+        size_t stride, const kiss_fft_cfg st, int radix);
 #endif
 
 /* perform the butterfly for one stage of a mixed radix FFT */
@@ -282,7 +287,9 @@ static void kf_bfly_generic(
         case 11: kf_bfly_small_odd(Fout, fstride, st, m, 11); return;
         case 13: kf_bfly_small_odd(Fout, fstride, st, m, 13); return;
     }
-    if (p == st->factors[KF_CONVOLUTION_RADIX] && kf_bfly_convolution(Fout, fstride, st, m, p))
+    if (p == st->factors[KF_CONVOLUTION_RADIX] &&
+            (m != 1 || st->factors[KF_CONVOLUTION_PADDED] >= p) &&
+            kf_bfly_convolution(Fout, fstride, st, m, p))
         return;
 #endif
 
@@ -338,6 +345,13 @@ void kf_work(
     const int p=*factors++; /* the radix  */
     const int m=*factors++; /* stage's fft length/p */
     const kiss_fft_cpx * Fout_end = Fout + p*m;
+
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+    if (m == 1 && p == st->factors[KF_CONVOLUTION_RADIX] &&
+            st->factors[KF_CONVOLUTION_PADDED] < p &&
+            kf_rader_leaf(Fout, f, fstride*in_stride, st, p))
+        return;
+#endif
 
 #ifdef _OPENMP
     // use openmp extensions at the
@@ -478,6 +492,39 @@ static kiss_fft_cpx kf_convolve(kiss_fft_cpx *buf, kiss_fft_cpx *spectrum,
     }
     kiss_fft(conv, buf, spectrum);
     return dc;
+}
+
+/* The leaf's output is available as the first convolution buffer. Gather
+ * directly from the decimated input before kf_work copies any samples. */
+static int kf_rader_leaf(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
+        size_t stride, const kiss_fft_cfg st, int radix)
+{
+    const int len = radix - 1;
+    const size_t offset = kf_convolution_state_offset(st->nfft, radix, len);
+    const kiss_fft_cfg conv = (kiss_fft_cfg)((char*)st + offset);
+    const kiss_fft_cpx *kernel = st->twiddles +
+        kf_convolution_kernel_offset(st->nfft, radix, len);
+    const unsigned char *output_map = (const unsigned char *)(st->twiddles + st->nfft);
+    const unsigned char *input_map = output_map + len*sizeof(uint16_t);
+    kiss_fft_cpx *spectrum = (kiss_fft_cpx*)KISS_FFT_TMP_ALLOC((size_t)len*sizeof(*spectrum));
+    kiss_fft_cpx first, dc;
+    int i;
+
+    if (!spectrum)
+        return 0;
+    first = input[0];
+    for (i = 0; i < len; ++i)
+        Fout[i] = input[kf_rader_index(input_map, i)*stride];
+
+    dc = kf_convolve(Fout, spectrum, kernel, conv);
+    C_ADD(Fout[0], first, dc);
+    for (i = 0; i < len; ++i) {
+        const int j = kf_rader_index(output_map, i);
+        Fout[j].r = first.r + spectrum[i].r;
+        Fout[j].i = first.i - spectrum[i].i;
+    }
+    KISS_FFT_TMP_FREE(spectrum);
+    return 1;
 }
 
 static void kf_bfly_rader(kiss_fft_cpx *Fout, size_t fstride, const kiss_fft_cfg st,

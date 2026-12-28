@@ -63,6 +63,8 @@ static int n_unknown_free = 0;     /* free of a pointer nobody allocated */
 static int failures = 0;
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
 static size_t max_alloc = (size_t)-1;
+static size_t reject_size;
+static size_t last_alloc;
 static int n_rejected;
 #endif
 
@@ -108,10 +110,13 @@ static void *test_malloc(size_t n)
     char *raw;
     void *user;
 #if !defined(FIXED_POINT) && !defined(USE_SIMD)
-    if (n > max_alloc) {
+    if (n > max_alloc || (reject_size && n == reject_size)) {
+        if (n == reject_size)
+            reject_size = 0;
         ++n_rejected;
         return NULL;
     }
+    last_alloc = n;
 #endif
     raw = (char *)real_malloc(n + ALLOC_ALIGN);
     if (raw == NULL)
@@ -341,14 +346,19 @@ static void test_convolution(int n, int padded)
         }
         check_convolution_impulse(cfg, n);
 #ifndef KISS_FFT_USE_ALLOCA
-        max_alloc = n*sizeof(kiss_fft_cpx);
+        const size_t scratch = (padded < n ? padded : 2*padded)*sizeof(kiss_fft_cpx);
+        if (last_alloc != scratch) {
+            printf("FAIL: unexpected large-radix scratch allocation\n");
+            ++failures;
+        }
+        reject_size = scratch;
         n_rejected = 0;
         check_convolution_impulse(cfg, n);
-        if (n_rejected != 1) {
+        if (n_rejected != 1 || last_alloc != n*sizeof(kiss_fft_cpx)) {
             printf("FAIL: did not exercise the large-radix scratch fallback\n");
             ++failures;
         }
-        max_alloc = (size_t)-1;
+        reject_size = 0;
 #endif
     }
     real_free(mem);
