@@ -130,6 +130,60 @@ static void kf_bfly3(
 
      tw1=tw2=st->twiddles;
 
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__) && __GNUC__ >= 12
+    if (sizeof(kiss_fft_scalar) == sizeof(float) &&
+            sizeof(kiss_fft_cpx) == 2*sizeof(float)) {
+        typedef kiss_fft_scalar kf_radix3_vector
+            __attribute__((vector_size(4*sizeof(kiss_fft_scalar))));
+        const kf_radix3_vector sine = {-epi3.i, epi3.i, -epi3.i, epi3.i};
+        const kf_radix3_vector half = {0.5f, 0.5f, 0.5f, 0.5f};
+        const kiss_fft_cpx t1 = kf_mul_zero_phase(Fout[m], tw1->i);
+        const kiss_fft_cpx t2 = kf_mul_zero_phase(Fout[m2], tw2->i);
+        const kiss_fft_cpx sum = {t1.r + t2.r, t1.i + t2.i};
+        const kiss_fft_cpx diff = {(t1.r - t2.r)*epi3.i, (t1.i - t2.i)*epi3.i};
+        const kiss_fft_cpx center = {Fout->r - HALF_OF(sum.r), Fout->i - HALF_OF(sum.i)};
+        Fout->r += sum.r;
+        Fout->i += sum.i;
+        Fout[m].r = center.r - diff.i;
+        Fout[m].i = center.i + diff.r;
+        Fout[m2].r = center.r + diff.i;
+        Fout[m2].i = center.i - diff.r;
+
+        ++Fout;
+        tw1 += fstride;
+        tw2 += fstride*2;
+        /* Factorization removes all factors of two before radix three.
+         * The unity column leaves an even number of columns. */
+        for (k = 1; k < m; k += 2) {
+            kf_radix3_vector x, y, dc;
+            const kiss_fft_cpx w1a = tw1[0], w1b = tw1[fstride];
+            const kiss_fft_cpx w2a = tw2[0], w2b = tw2[2*fstride];
+            const kf_radix3_vector wr1 = {w1a.r, w1a.r, w1b.r, w1b.r};
+            const kf_radix3_vector wr2 = {w2a.r, w2a.r, w2b.r, w2b.r};
+            const kf_radix3_vector wi1 = {-w1a.i, w1a.i, -w1b.i, w1b.i};
+            const kf_radix3_vector wi2 = {-w2a.i, w2a.i, -w2b.i, w2b.i};
+            memcpy(&x, Fout + m, sizeof(x));
+            memcpy(&y, Fout + m2, sizeof(y));
+            memcpy(&dc, Fout, sizeof(dc));
+            const kf_radix3_vector a = x*wr1 + __builtin_shufflevector(x, x, 1, 0, 3, 2)*wi1;
+            const kf_radix3_vector b = y*wr2 + __builtin_shufflevector(y, y, 1, 0, 3, 2)*wi2;
+            const kf_radix3_vector both = a + b;
+            const kf_radix3_vector odd = sine*__builtin_shufflevector(a - b, a - b, 1, 0, 3, 2);
+            const kf_radix3_vector middle = dc - half*both;
+            const kf_radix3_vector out0 = dc + both;
+            const kf_radix3_vector out1 = middle + odd;
+            const kf_radix3_vector out2 = middle - odd;
+            memcpy(Fout, &out0, sizeof(out0));
+            memcpy(Fout + m, &out1, sizeof(out1));
+            memcpy(Fout + m2, &out2, sizeof(out2));
+            Fout += 2;
+            tw1 += 2*fstride;
+            tw2 += 4*fstride;
+        }
+        return;
+    }
+#endif
+
      do{
          kiss_fft_cpx center;
          C_FIXDIV(*Fout,3); C_FIXDIV(Fout[m],3); C_FIXDIV(Fout[m2],3);
@@ -248,8 +302,39 @@ typedef kiss_fft_scalar kf_odd_vector
     __attribute__((vector_size(4*sizeof(kiss_fft_scalar))));
 
 __attribute__((always_inline))
+static inline void kf_odd_root(kf_odd_vector *roots, const kiss_fft_cpx *tw,
+        size_t step, int p, int j)
+{
+    const kiss_fft_cpx c = tw[j*step];
+    const kf_odd_vector root = {c.r, c.r, c.i, c.i};
+    roots[j] = root;
+    const kf_odd_vector conjugate = {c.r, c.r, -c.i, -c.i};
+    roots[p - j] = conjugate;
+}
+
+__attribute__((always_inline))
+static inline void kf_odd_emit(kiss_fft_cpx *out, const unsigned char *row,
+        const kf_odd_vector *roots, const kf_odd_vector *pairs,
+        kiss_fft_cpx dc, int m, int p, int half, int k)
+{
+    kf_odd_vector t = {dc.r, dc.i, 0, 0};
+    switch (half) {
+    case 6: t += roots[row[5]] * pairs[5]; /* fall through */
+    case 5: t += roots[row[4]] * pairs[4];
+            t += roots[row[3]] * pairs[3]; /* fall through */
+    default: t += roots[row[2]] * pairs[2];
+             t += roots[row[1]] * pairs[1];
+             t += roots[row[0]] * pairs[0];
+    }
+    const kiss_fft_cpx positive = {t[0] - t[2], t[1] + t[3]};
+    out[(k + 1)*m] = positive;
+    const kiss_fft_cpx negative = {t[0] + t[2], t[1] - t[3]};
+    out[(p - k - 1)*m] = negative;
+}
+
+__attribute__((always_inline))
 static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
-        const kiss_fft_cfg st, int m, int p)
+        const kiss_fft_cfg st, int m, int p, int leaf)
 {
     /* Row k-1 contains (k*j) % p for j=1 through p/2. The roots
      * themselves come from the plan, including exact conjugate pairs. */
@@ -279,51 +364,85 @@ static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
     const unsigned char (*grid)[6] = grids[p == 7 ? 0 : p == 11 ? 1 : 2];
     const kiss_fft_cpx *tw = st->twiddles;
     const size_t step = fstride*m;
+    /* Active grid entries use roots 1 through p-1 and pairs 0 through half-1. */
     kf_odd_vector roots[13];
-    const kf_odd_vector zero = {0, 0, 0, 0};
-    roots[0] = zero;
-    for (int j = 1; j <= half; ++j) {
-        const kiss_fft_cpx c = tw[j*step];
-        const kf_odd_vector root = {c.r, c.r, c.i, c.i};
-        roots[j] = root;
-        const kf_odd_vector conjugate = {c.r, c.r, -c.i, -c.i};
-        roots[p - j] = conjugate;
+    /* Let GCC specialize the single radix-7 column fully. */
+    if (leaf) {
+        for (int j = 1; j <= half; ++j)
+            kf_odd_root(roots, tw, step, p, j);
+    } else {
+#if __GNUC__ >= 8
+#pragma GCC unroll 1
+#endif
+        for (int j = 1; j <= half; ++j)
+            kf_odd_root(roots, tw, step, p, j);
     }
 
     unsigned phase = 0;
     for (int u = 0; u < m; ++u, ++out, phase += (unsigned)fstride) {
         const kiss_fft_cpx dc = *out;
         kiss_fft_cpx sum = dc;
-        kf_odd_vector pairs[6] = {{0, 0, 0, 0}};
-        for (int j = 1; j <= half; ++j) {
-            kiss_fft_cpx x = out[j*m], y = out[(p - j)*m];
-            if (phase) {
-                const kiss_fft_cpx a = x, b = y;
-                C_MUL(x, a, tw[j*phase]);
-                C_MUL(y, b, tw[(p - j)*phase]);
+        /* All supported radices fill the first three pairs. */
+        kf_odd_vector pairs[6];
+        const kf_odd_vector zero = {0, 0, 0, 0};
+        pairs[3] = zero;
+        pairs[4] = zero;
+        pairs[5] = zero;
+        if (leaf) {
+            for (int j = 1; j <= half; ++j) {
+                const kiss_fft_cpx x = out[j*m], y = out[(p - j)*m];
+                const kiss_fft_cpx s = {x.r + y.r, x.i + y.i};
+                const kiss_fft_cpx d = {x.r - y.r, x.i - y.i};
+                const kf_odd_vector pair = {s.r, s.i, d.i, d.r};
+                pairs[j - 1] = pair;
+                C_ADDTO(sum, s);
             }
-            const kiss_fft_cpx s = {x.r + y.r, x.i + y.i};
-            const kiss_fft_cpx d = {x.r - y.r, x.i - y.i};
-            const kf_odd_vector pair = {s.r, s.i, d.i, d.r};
-            pairs[j - 1] = pair;
-            C_ADDTO(sum, s);
+        } else {
+            const kiss_fft_cpx *low_data = out + m, *high_data = out + (p - 1)*m;
+            const kiss_fft_cpx *low_twiddle = tw + phase, *high_twiddle = tw + (p - 1)*phase;
+            for (int j = 1; j <= half; ++j) {
+                kiss_fft_cpx x = *low_data, y = *high_data;
+                kf_odd_vector both = {x.r, y.r, x.i, y.i};
+                if (phase) {
+                    /* Pack the complementary products in [xr, yr, xi, yi] order. */
+                    const kiss_fft_cpx a = *low_twiddle, b = *high_twiddle;
+                    const kf_odd_vector real = {a.r, b.r, a.r, b.r};
+                    const kf_odd_vector imag = {-a.i, -b.i, a.i, b.i};
+#if __GNUC__ >= 12
+                    const kf_odd_vector swapped = __builtin_shufflevector(both, both, 2, 3, 0, 1);
+#else
+                    const kf_odd_vector swapped = {both[2], both[3], both[0], both[1]};
+#endif
+                    both = both*real + swapped*imag;
+                }
+#if __GNUC__ >= 12
+                const kf_odd_vector left = __builtin_shufflevector(both, both, 0, 2, 2, 0);
+                const kf_odd_vector right = __builtin_shufflevector(both, both, 1, 3, 3, 1);
+#else
+                const kf_odd_vector left = {both[0], both[2], both[2], both[0]};
+                const kf_odd_vector right = {both[1], both[3], both[3], both[1]};
+#endif
+                const kf_odd_vector sign = {1, 1, -1, -1};
+                const kf_odd_vector pair = left + right*sign;
+                const kiss_fft_cpx s = {pair[0], pair[1]};
+                pairs[j - 1] = pair;
+                C_ADDTO(sum, s);
+                low_data += m;
+                high_data -= m;
+                low_twiddle += phase;
+                high_twiddle -= phase;
+            }
         }
         *out = sum;
-        for (int k = 0; k < half; ++k) {
-            const unsigned char *row = grid[k];
-            kf_odd_vector t = {dc.r, dc.i, 0, 0};
-            switch (half) {
-            case 6: t += roots[row[5]] * pairs[5]; /* fall through */
-            case 5: t += roots[row[4]] * pairs[4];
-                    t += roots[row[3]] * pairs[3]; /* fall through */
-            default: t += roots[row[2]] * pairs[2];
-                     t += roots[row[1]] * pairs[1];
-                     t += roots[row[0]] * pairs[0];
-            }
-            const kiss_fft_cpx positive = {t[0] - t[2], t[1] + t[3]};
-            out[(k + 1)*m] = positive;
-            const kiss_fft_cpx negative = {t[0] + t[2], t[1] - t[3]};
-            out[(p - k - 1)*m] = negative;
+        if (leaf) {
+            for (int k = 0; k < half; ++k)
+                kf_odd_emit(out, grid[k], roots, pairs, dc, m, p, half, k);
+        } else {
+#if __GNUC__ >= 8
+#pragma GCC unroll 1
+#endif
+            for (int k = 0; k < half; ++k)
+                kf_odd_emit(out, grid[k], roots, pairs, dc, m, p, half, k);
         }
     }
 }
@@ -332,7 +451,7 @@ __attribute__((noinline, optimize("no-unswitch-loops")))
 static void kf_bfly_small_odd_fast(kiss_fft_cpx *out, size_t fstride,
         const kiss_fft_cfg st, int m, int p)
 {
-    kf_bfly_small_odd_body(out, fstride, st, m, p);
+    kf_bfly_small_odd_body(out, fstride, st, m, p, 0);
 }
 
 #endif
@@ -382,6 +501,30 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
             C_ADDTO(*Fout, sum[j - 1]);
         }
 
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+        if (sizeof(kiss_fft_scalar) == sizeof(double) && p == 11) {
+            static const unsigned char rows[5][5] = {
+                {1, 2, 3, 4, 5}, {2, 4, 6, 8, 10}, {3, 6, 9, 1, 4},
+                {4, 8, 1, 5, 9}, {5, 10, 4, 9, 3}
+            };
+            for (k = 0; k < 5; ++k) {
+                kiss_fft_cpx even = dc;
+                kiss_fft_cpx odd = {0, 0};
+                for (j = 0; j < 5; ++j) {
+                    const kiss_fft_cpx w = roots[rows[k][j]];
+                    even.r += w.r*sum[j].r;
+                    even.i += w.r*sum[j].i;
+                    odd.r += w.i*diff[j].i;
+                    odd.i += w.i*diff[j].r;
+                }
+                Fout[(k + 1)*m].r = even.r - odd.r;
+                Fout[(k + 1)*m].i = even.i + odd.i;
+                Fout[(10 - k)*m].r = even.r + odd.r;
+                Fout[(10 - k)*m].i = even.i - odd.i;
+            }
+            continue;
+        }
+#endif
         for (k = 1; k <= half; ++k) {
             kiss_fft_cpx even = dc;
             kiss_fft_cpx odd = { 0, 0 };
@@ -437,10 +580,9 @@ static void kf_bfly_generic(
         int p
         )
 {
-    int u,k,q1,q;
+    int u, q1, q;
     kiss_fft_cpx * twiddles = st->twiddles;
-    kiss_fft_cpx t;
-    int Norig = st->nfft;
+    const unsigned nfft = (unsigned)st->nfft;
 #ifndef KISS_FFT_USE_ALLOCA
     /* Small unsupported radices recur at the leaves of mixed-radix FFTs. */
     kiss_fft_cpx scratch_local[16];
@@ -453,7 +595,7 @@ static void kf_bfly_generic(
     if (sizeof(kiss_fft_scalar) == sizeof(float)) {
         /* A single radix-7 column specializes the common dot product. */
         if (p == 7 && m == 1) {
-            kf_bfly_small_odd_body(Fout, fstride, st, 1, 7);
+            kf_bfly_small_odd_body(Fout, fstride, st, 1, 7, 1);
             return;
         }
         if (p == 7 || p == 11 || p == 13) {
@@ -486,25 +628,27 @@ static void kf_bfly_generic(
         return;
     }
 
-    for ( u=0; u<m; ++u ) {
-        k=u;
-        for ( q1=0 ; q1<p ; ++q1 ) {
-            scratch[q1] = Fout[ k  ];
-            C_FIXDIV(scratch[q1],p);
-            k += m;
+    for (u = 0; u < m; ++u) {
+        for (q = p; q-- > 0;) {
+            scratch[q] = Fout[u + q*m];
+            C_FIXDIV(scratch[q], p);
         }
 
-        k=u;
-        for ( q1=0 ; q1<p ; ++q1 ) {
-            int twidx=0;
-            Fout[ k ] = scratch[0];
-            for (q=1;q<p;++q ) {
-                twidx += fstride * k;
-                if (twidx>=Norig) twidx-=Norig;
-                C_MUL(t,scratch[q] , twiddles[twidx] );
-                C_ADDTO( Fout[ k ] ,t);
+        for (q1 = 0; q1 < p; ++q1) {
+            const int k = u + q1*m;
+            /* Both terms are below nfft, so their sum fits unsigned. */
+            const unsigned step = (unsigned)(fstride*k);
+            unsigned index = 0;
+            kiss_fft_cpx sum = scratch[0];
+            for (q = 1; q < p; ++q) {
+                kiss_fft_cpx term;
+                index += step;
+                if (index >= nfft)
+                    index -= nfft;
+                C_MUL(term, scratch[q], twiddles[index]);
+                C_ADDTO(sum, term);
             }
-            k += m;
+            Fout[k] = sum;
         }
     }
 #ifndef KISS_FFT_USE_ALLOCA
@@ -588,6 +732,9 @@ void kf_work(
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+__attribute__((optimize("Os")))
+#endif
 static int kf_is_smooth(int rest)
 {
     while (rest % 2 == 0)
@@ -600,6 +747,9 @@ static int kf_is_smooth(int rest)
 }
 
 #ifdef KISS_FFT_FAST_RADICES
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+__attribute__((noinline))
+#endif
 static int kf_rader_mod_pow(int base, int exponent, int modulus)
 {
     /* Both factors are below radix, which is at most 65536. */
@@ -656,6 +806,9 @@ static size_t kf_convolution_state_offset(size_t coeffs)
 }
 
 /* The writable work planes and the kernel occupy disjoint ranges. */
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+__attribute__((noinline))
+#endif
 static kiss_fft_cpx kf_convolve(kiss_fft_cpx *KF_RESTRICT buf, kiss_fft_cpx *spectrum,
         const kiss_fft_cpx *kernel, kiss_fft_cfg conv)
 {
@@ -971,7 +1124,12 @@ static void kf_init_convolution(kiss_fft_cfg st, int nfft, int inverse_fft,
  * The return value is a contiguous block of memory, allocated with malloc.  As such,
  * It can be freed with free(), rather than a kiss_fft-specific function.
  * */
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+static inline __attribute__((always_inline))
+kiss_fft_cfg kf_fft_alloc_impl(int nfft,int inverse_fft,void * mem,size_t * lenmem )
+#else
 kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem )
+#endif
 {
     KISS_FFT_ALIGN_CHECK(mem)
 
@@ -1023,6 +1181,22 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     }
     return st;
 }
+
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && __GNUC__ >= 12
+/* Keep float plan allocation compact without size-optimizing double setup. */
+__attribute__((optimize("Os")))
+static kiss_fft_cfg kf_fft_alloc_small(int nfft, int inverse_fft, void *mem, size_t *lenmem)
+{
+    return kf_fft_alloc_impl(nfft, inverse_fft, mem, lenmem);
+}
+
+kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem )
+{
+    if (sizeof(kiss_fft_scalar) == sizeof(float))
+        return kf_fft_alloc_small(nfft, inverse_fft, mem, lenmem);
+    return kf_fft_alloc_impl(nfft, inverse_fft, mem, lenmem);
+}
+#endif
 
 
 /* Keep stride and in-place dispatch shared by the public wrappers. */
