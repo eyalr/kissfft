@@ -249,6 +249,12 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
     const kiss_fft_cpx *tw = st->twiddles;
     const size_t step = fstride*m;
     const int half = p/2;
+    /* Narrow induction saves code in GCC fast-math builds.
+     * Since p*m*fstride == st->nfft, the phase and its multiples fit. */
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+    const unsigned phase_stride = (unsigned)fstride;
+    unsigned phase = 0;
+#endif
     kiss_fft_cpx roots[13];
     int j, k, u;
 
@@ -257,9 +263,14 @@ static void kf_bfly_small_odd(kiss_fft_cpx *Fout, size_t fstride,
         roots[p - j].r = roots[j].r;
         roots[p - j].i = -roots[j].i;
     }
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__)
+    for (u = 0; u < m; ++u, ++Fout, phase += phase_stride) {
+#else
     for (u = 0; u < m; ++u, ++Fout) {
-        const kiss_fft_cpx dc = *Fout;
         const size_t phase = u*fstride;
+#endif
+        const kiss_fft_cpx dc = *Fout;
+
         kiss_fft_cpx sum[6], diff[6];
         for (j = 1; j <= half; ++j) {
             kiss_fft_cpx first, second;
