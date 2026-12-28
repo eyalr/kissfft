@@ -300,16 +300,47 @@ static void kf_bfly5(
  * together. Fast-math permits the shared dot product's reordered additions. */
 typedef kiss_fft_scalar kf_odd_vector
     __attribute__((vector_size(4*sizeof(kiss_fft_scalar))));
+typedef kiss_fft_scalar kf_odd_half_vector
+    __attribute__((vector_size(2*sizeof(kiss_fft_scalar))));
+#if __GNUC__ >= 12
+/* Load adjacent real and imaginary lanes together without assuming alignment. */
+__attribute__((always_inline))
+static inline void kf_odd_pack(kf_odd_vector *packed,
+        const kiss_fft_cpx *left, const kiss_fft_cpx *right)
+{
+    kf_odd_half_vector x, y;
+    memcpy(&x, left, sizeof(x));
+    memcpy(&y, right, sizeof(y));
+    *packed = __builtin_shufflevector(x, y, 0, 1, 2, 3);
+}
+__attribute__((always_inline))
+static inline void kf_odd_pair(kf_odd_vector *pair, const kf_odd_vector *packed)
+{
+    const kf_odd_vector both = *packed;
+    const kf_odd_vector high = __builtin_shufflevector(both, both, 2, 3, 0, 1);
+    const kf_odd_vector sum = both + high, diff = both - high;
+    *pair = __builtin_shufflevector(sum, diff, 0, 1, 5, 4);
+}
+#endif
 
 __attribute__((always_inline))
 static inline void kf_odd_root(kf_odd_vector *roots, const kiss_fft_cpx *tw,
         size_t step, int p, int j)
 {
+#if __GNUC__ >= 12
+    kf_odd_half_vector c;
+    memcpy(&c, tw + j*step, sizeof(c));
+    const kf_odd_vector root = __builtin_shufflevector(c, c, 0, 0, 1, 1);
+    const kf_odd_vector sign = {1, 1, -1, -1};
+    roots[j] = root;
+    roots[p - j] = root*sign;
+#else
     const kiss_fft_cpx c = tw[j*step];
     const kf_odd_vector root = {c.r, c.r, c.i, c.i};
     roots[j] = root;
     const kf_odd_vector conjugate = {c.r, c.r, -c.i, -c.i};
     roots[p - j] = conjugate;
+#endif
 }
 
 __attribute__((always_inline))
@@ -382,18 +413,21 @@ static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
     for (int u = 0; u < m; ++u, ++out, phase += (unsigned)fstride) {
         const kiss_fft_cpx dc = *out;
         kiss_fft_cpx sum = dc;
-        /* All supported radices fill the first three pairs. */
+        /* Each output row reads only the half pairs filled below. */
         kf_odd_vector pairs[6];
-        const kf_odd_vector zero = {0, 0, 0, 0};
-        pairs[3] = zero;
-        pairs[4] = zero;
-        pairs[5] = zero;
         if (leaf) {
             for (int j = 1; j <= half; ++j) {
+#if __GNUC__ >= 12
+                kf_odd_vector both, pair;
+                kf_odd_pack(&both, out + j*m, out + (p - j)*m);
+                kf_odd_pair(&pair, &both);
+                const kiss_fft_cpx s = {pair[0], pair[1]};
+#else
                 const kiss_fft_cpx x = out[j*m], y = out[(p - j)*m];
                 const kiss_fft_cpx s = {x.r + y.r, x.i + y.i};
                 const kiss_fft_cpx d = {x.r - y.r, x.i - y.i};
                 const kf_odd_vector pair = {s.r, s.i, d.i, d.r};
+#endif
                 pairs[j - 1] = pair;
                 C_ADDTO(sum, s);
             }
@@ -401,6 +435,20 @@ static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
             const kiss_fft_cpx *low_data = out + m, *high_data = out + (p - 1)*m;
             const kiss_fft_cpx *low_twiddle = tw + phase, *high_twiddle = tw + (p - 1)*phase;
             for (int j = 1; j <= half; ++j) {
+#if __GNUC__ >= 12
+                kf_odd_vector both, pair;
+                kf_odd_pack(&both, low_data, high_data);
+                if (phase) {
+                    kf_odd_vector twiddles;
+                    kf_odd_pack(&twiddles, low_twiddle, high_twiddle);
+                    const kf_odd_vector real = __builtin_shufflevector(twiddles, twiddles, 0, 0, 2, 2);
+                    const kf_odd_vector imag = __builtin_shufflevector(twiddles, twiddles, 1, 1, 3, 3);
+                    const kf_odd_vector swapped = __builtin_shufflevector(both, both, 1, 0, 3, 2);
+                    const kf_odd_vector sign = {-1, 1, -1, 1};
+                    both = both*real + swapped*imag*sign;
+                }
+                kf_odd_pair(&pair, &both);
+#else
                 kiss_fft_cpx x = *low_data, y = *high_data;
                 kf_odd_vector both = {x.r, y.r, x.i, y.i};
                 if (phase) {
@@ -408,22 +456,14 @@ static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
                     const kiss_fft_cpx a = *low_twiddle, b = *high_twiddle;
                     const kf_odd_vector real = {a.r, b.r, a.r, b.r};
                     const kf_odd_vector imag = {-a.i, -b.i, a.i, b.i};
-#if __GNUC__ >= 12
-                    const kf_odd_vector swapped = __builtin_shufflevector(both, both, 2, 3, 0, 1);
-#else
                     const kf_odd_vector swapped = {both[2], both[3], both[0], both[1]};
-#endif
                     both = both*real + swapped*imag;
                 }
-#if __GNUC__ >= 12
-                const kf_odd_vector left = __builtin_shufflevector(both, both, 0, 2, 2, 0);
-                const kf_odd_vector right = __builtin_shufflevector(both, both, 1, 3, 3, 1);
-#else
                 const kf_odd_vector left = {both[0], both[2], both[2], both[0]};
                 const kf_odd_vector right = {both[1], both[3], both[3], both[1]};
-#endif
                 const kf_odd_vector sign = {1, 1, -1, -1};
                 const kf_odd_vector pair = left + right*sign;
+#endif
                 const kiss_fft_cpx s = {pair[0], pair[1]};
                 pairs[j - 1] = pair;
                 C_ADDTO(sum, s);
@@ -446,8 +486,12 @@ static inline void kf_bfly_small_odd_body(kiss_fft_cpx *out, size_t fstride,
         }
     }
 }
-
+#if __GNUC__ >= 12
+/* One shared loop also handles the unit-stride columns of radix 11 and 13. */
+__attribute__((noinline, optimize("no-unswitch-loops", "no-version-loops-for-strides")))
+#else
 __attribute__((noinline, optimize("no-unswitch-loops")))
+#endif
 static void kf_bfly_small_odd_fast(kiss_fft_cpx *out, size_t fstride,
         const kiss_fft_cfg st, int m, int p)
 {
