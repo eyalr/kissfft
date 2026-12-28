@@ -35,6 +35,18 @@ static void kf_bfly2(
     }while (--m);
 }
 
+#ifdef KISS_FFT_FAST_RADICES
+/* At zero phase the real part is one. Keep the imaginary signed zero. */
+static inline kiss_fft_cpx kf_mul_zero_phase(kiss_fft_cpx value, kiss_fft_scalar imag)
+{
+    const kiss_fft_cpx result = {
+        value.r - value.i*imag,
+        value.r*imag + value.i
+    };
+    return result;
+}
+#endif
+
 static void kf_bfly4(
         kiss_fft_cpx * Fout,
         const size_t fstride,
@@ -55,9 +67,19 @@ static void kf_bfly4(
     do {
         C_FIXDIV(*Fout,4); C_FIXDIV(Fout[m],4); C_FIXDIV(Fout[m2],4); C_FIXDIV(Fout[m3],4);
 
-        C_MUL(scratch[0],Fout[m] , *tw1 );
-        C_MUL(scratch[1],Fout[m2] , *tw2 );
-        C_MUL(scratch[2],Fout[m3] , *tw3 );
+#ifdef KF_GCC_SPEED_PATHS
+        if (k == m) {
+            const kiss_fft_scalar imag = tw1->i;
+            scratch[0] = kf_mul_zero_phase(Fout[m], imag);
+            scratch[1] = kf_mul_zero_phase(Fout[m2], imag);
+            scratch[2] = kf_mul_zero_phase(Fout[m3], imag);
+        } else
+#endif
+        {
+            C_MUL(scratch[0],Fout[m] , *tw1 );
+            C_MUL(scratch[1],Fout[m2] , *tw2 );
+            C_MUL(scratch[2],Fout[m3] , *tw3 );
+        }
 
         C_SUB( scratch[5] , *Fout, scratch[1] );
         C_ADDTO(*Fout, scratch[1]);
@@ -122,18 +144,6 @@ static void kf_bfly3(
          ++Fout;
      }while(--k);
 }
-
-#ifdef KISS_FFT_FAST_RADICES
-/* At zero phase the real part is one. Keep the imaginary signed zero. */
-static inline kiss_fft_cpx kf_mul_zero_phase(kiss_fft_cpx value, kiss_fft_scalar imag)
-{
-    const kiss_fft_cpx result = {
-        value.r - value.i*imag,
-        value.r*imag + value.i
-    };
-    return result;
-}
-#endif
 
 static void kf_bfly5(
         kiss_fft_cpx * Fout,
@@ -445,7 +455,8 @@ static int kf_is_smooth(int rest)
 #ifdef KISS_FFT_FAST_RADICES
 static int kf_rader_mod_pow(int base, int exponent, int modulus)
 {
-    uint64_t value = 1, power = base;
+    /* Both factors are below radix, which is at most 65536. */
+    uint32_t value = 1, power = base;
     while (exponent) {
         if (exponent & 1)
             value = value*power % modulus;
@@ -507,8 +518,16 @@ static kiss_fft_cpx kf_convolve(kiss_fft_cpx *buf, kiss_fft_cpx *spectrum,
     dc = spectrum[0];
     /* Conjugate before and after the second forward FFT to invert it. */
     for (i = 0; i < conv->nfft; ++i) {
+#ifdef __clang__
+        /* Clang emits a smaller loop when writing directly to the buffer. */
         C_MUL(buf[i], spectrum[i], kernel[i]);
         buf[i].i = -buf[i].i;
+#else
+        kiss_fft_cpx product;
+        C_MUL(product, spectrum[i], kernel[i]);
+        product.i = -product.i;
+        buf[i] = product;
+#endif
     }
     kiss_fft(conv, buf, spectrum);
     return dc;
@@ -560,7 +579,9 @@ static int kf_bfly_convolution(kiss_fft_cpx *Fout, const kiss_fft_cpx *input,
             if (phase) {
                 for (i = 0; i < padded; ++i) {
                     const int j = kf_rader_index(map, padded - i);
-                    C_MUL(buf[i], src[j*input_stride], st->twiddles[j*phase]);
+                    const kiss_fft_cpx sample = src[j*input_stride];
+                    const kiss_fft_cpx twiddle = st->twiddles[j*phase];
+                    C_MUL(buf[i], sample, twiddle);
                 }
             } else {
                 for (i = 0; i < padded; ++i)
@@ -606,9 +627,8 @@ static
 int *kf_factor(int n,int * facbuf)
 {
     int p=4;
-    double floor_sqrt;
-    floor_sqrt = floor( sqrt((double)n) );
-
+    const double root = sqrt((double)n);
+    const int floor_sqrt = (int)root;
     /*factor out powers of 4, powers of 2, then any remaining primes */
     do {
         while (n % p) {
@@ -721,7 +741,7 @@ static void kf_init_convolution(kiss_fft_cfg st, int nfft, int inverse_fft,
             const double angle = step*j;
             kf_rader_set_index(output_map, i, j);
             kf_cexp(initial + i, angle);
-            j = (int)((uint64_t)j*generator % radix);
+            j = (int)((uint32_t)j*generator % radix);
         }
     } else {
         /* Borrow the outer tables to build the padded Bluestein kernel. */
@@ -737,11 +757,37 @@ static void kf_init_convolution(kiss_fft_cfg st, int nfft, int inverse_fft,
     kiss_fft(conv, initial, kernel);
     for (i = 0; i < padded; ++i)
         C_MULBYSCALAR(kernel[i], norm);
-    if (padded >= radix)
+    if (padded >= radix) {
         for (i = 0; i < radix; ++i) {
             chirp[i].r = initial[i].r;
             chirp[i].i = -initial[i].i;
         }
+    }
+#ifdef KF_GCC_SPEED_PATHS
+    else if (nfft == radix) {
+        /* A prime-length Rader plan uses its outer twiddles only for
+         * the allocation-failure fallback. Reuse the kernel roots.
+         * The first half of the powers contains one member of each
+         * conjugate pair. Save them above the unread kernel samples. */
+        const unsigned char *map = (const unsigned char *)chirp;
+        const int half = padded/2;
+        for (i = 0; i < half; ++i) {
+            int j = kf_rader_index(map, i);
+            kiss_fft_cpx value = initial[i];
+            if (j <= half) {
+                value.i = -value.i;
+                j = radix - j;
+            }
+            initial[j] = value;
+        }
+        initial[0].r = 1;
+        initial[0].i = inverse_fft ? 0.0 : -0.0;
+        for (i = 1; i <= half; ++i) {
+            initial[i].r = initial[radix - i].r;
+            initial[i].i = -initial[radix - i].i;
+        }
+    }
+#endif
 }
 #endif
 
@@ -796,7 +842,11 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
 #else
         kf_factor(nfft, st->factors);
 #endif
+#ifdef KF_GCC_SPEED_PATHS
+        kf_init(st, nfft, inverse_fft, padded && nfft == radix && padded < radix ? 0 : nfft);
+#else
         kf_init(st, nfft, inverse_fft, nfft);
+#endif
     }
     return st;
 }

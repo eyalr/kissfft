@@ -22,6 +22,13 @@
 #define KISS_FFT_FAST_RADICES
 #endif
 
+/* These radix-4 and Rader setup paths were measured on GCC.
+ * Keep the smaller paths on Clang and in size builds. */
+#if defined(KISS_FFT_FAST_RADICES) && defined(__GNUC__) && !defined(__clang__) && \
+        defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
+#define KF_GCC_SPEED_PATHS
+#endif
+
 #define MAXFACTORS 32
 /* e.g. an fft of length 128 has 4 factors
  as far as kissfft is concerned
