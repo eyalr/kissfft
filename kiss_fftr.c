@@ -18,6 +18,90 @@ struct kiss_fftr_state{
 #endif
 };
 
+/* Pack ordinary float bin pairs with the target's 128-bit vector unit. */
+#if defined(KISS_FFT_FAST_RADICES) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && \
+        ((defined(__SSE2__) && defined(__SSE_MATH__)) || \
+         (defined(__aarch64__) && defined(__ARM_NEON))) && \
+        !defined(__cplusplus) && \
+        (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12))
+#define KF_REAL_SIMD
+#include <stdint.h>
+
+typedef float kf_real_vec __attribute__((vector_size(16)));
+typedef uint32_t kf_real_bits __attribute__((vector_size(16)));
+
+static inline kf_real_vec kf_real_load(const kiss_fft_cpx *src)
+{
+    kf_real_vec v;
+    memcpy(&v, src, sizeof(v));
+    return v;
+}
+
+static inline void kf_real_store(kiss_fft_cpx *dst, kf_real_vec v)
+{
+    memcpy(dst, &v, sizeof(v));
+}
+
+static inline kf_real_vec kf_real_conj(kf_real_vec v)
+{
+    const kf_real_bits sign = {0, 0x80000000u, 0, 0x80000000u};
+    return (kf_real_vec)((kf_real_bits)v ^ sign);
+}
+
+static inline kf_real_vec kf_real_reverse(kf_real_vec v)
+{
+    return __builtin_shufflevector(v, v, 2, 3, 0, 1);
+}
+
+static inline void kf_real_bin_pairs(const kiss_fft_cpx *src, kiss_fft_cpx *dst,
+                                    const kiss_fft_cpx *twiddles, int ncfft, int inverse)
+{
+    /* The low and mirrored bins run in opposite directions. For an odd
+     * pair count, the last iteration has only one valid twiddle. */
+    for (int k = 1; k <= ncfft / 2; k += 2) {
+        const int single = k == ncfft / 2;
+        const int mirror = ncfft - k;
+        kf_real_vec low, high, tw;
+
+        if (single) {
+            low  = (kf_real_vec){src[k].r, src[k].i};
+            high = (kf_real_vec){src[mirror].r, src[mirror].i};
+            tw   = (kf_real_vec){twiddles[k - 1].r, twiddles[k - 1].i};
+        } else {
+            low  = kf_real_load(src + k);
+            high = kf_real_reverse(kf_real_load(src + mirror - 1));
+            tw   = kf_real_load(twiddles + k - 1);
+        }
+
+        high = kf_real_conj(high);
+        kf_real_vec sum = low + high;
+        kf_real_vec diff = low - high;
+        kf_real_vec real = __builtin_shufflevector(diff, diff, 0, 0, 2, 2);
+        kf_real_vec imag = __builtin_shufflevector(diff, diff, 1, 1, 3, 3);
+        kf_real_vec swapped = __builtin_shufflevector(tw, tw, 1, 0, 3, 2);
+        /* Subtract in the real lanes and add in the imaginary lanes. */
+        kf_real_vec product = real * tw - kf_real_conj(imag * swapped);
+
+        low = sum + product;
+        if (inverse) {
+            high = kf_real_conj(sum - product);
+        } else {
+            /* Negate the operands before subtracting to preserve signed zero. */
+            high = (kf_real_conj(sum) - kf_real_conj(product)) * 0.5f;
+            low *= 0.5f;
+        }
+
+        if (single) {
+            dst[k] = (kiss_fft_cpx){low[0], low[1]};
+            dst[mirror] = (kiss_fft_cpx){high[0], high[1]};
+        } else {
+            kf_real_store(dst + k, low);
+            kf_real_store(dst + mirror - 1, kf_real_reverse(high));
+        }
+    }
+}
+#endif
+
 kiss_fftr_cfg kiss_fftr_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem)
 {
 	KISS_FFT_ALIGN_CHECK(mem)
@@ -106,6 +190,12 @@ void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *fr
     freqdata[ncfft].i = freqdata[0].i = 0;
 #endif
 
+#ifdef KF_REAL_SIMD
+    if (__builtin_types_compatible_p(kiss_fft_scalar, float)) {
+        kf_real_bin_pairs(st->tmpbuf, freqdata, st->super_twiddles, ncfft, 0);
+        return;
+    }
+#endif
     for ( k=1;k <= ncfft/2 ; ++k ) {
         fpk    = st->tmpbuf[k];
         fpnk.r =   st->tmpbuf[ncfft-k].r;
@@ -140,6 +230,11 @@ void kiss_fftri(kiss_fftr_cfg st,const kiss_fft_cpx *freqdata,kiss_fft_scalar *t
     st->tmpbuf[0].i = freqdata[0].r - freqdata[ncfft].r;
     C_FIXDIV(st->tmpbuf[0],2);
 
+#ifdef KF_REAL_SIMD
+    if (__builtin_types_compatible_p(kiss_fft_scalar, float)) {
+        kf_real_bin_pairs(freqdata, st->tmpbuf, st->super_twiddles, ncfft, 1);
+    } else
+#endif
     for (k = 1; k <= ncfft / 2; ++k) {
         kiss_fft_cpx fk, fnkc, fek, fok, tmp;
         fk = freqdata[k];
