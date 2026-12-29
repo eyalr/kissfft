@@ -37,6 +37,24 @@ static inline kf_real_vec kf_real_load(const kiss_fft_cpx *src)
     return v;
 }
 
+static inline kf_real_vec kf_real_load_bin(const kiss_fft_cpx *src, int separate)
+{
+    if (separate)
+        return (kf_real_vec){src->r, src->i};
+
+    /* Copy exactly one complex float into the low lanes. A final twiddle
+     * may end at the allocation boundary. */
+    typedef uint64_t kf_real_words __attribute__((vector_size(16)));
+    uint64_t word;
+    memcpy(&word, src, sizeof(word));
+    return (kf_real_vec)(kf_real_words){word, 0};
+}
+
+static inline void kf_real_store_bin(kiss_fft_cpx *dst, kf_real_vec v)
+{
+    memcpy(dst, &v, sizeof(uint64_t));
+}
+
 static inline void kf_real_store(kiss_fft_cpx *dst, kf_real_vec v)
 {
     memcpy(dst, &v, sizeof(v));
@@ -56,6 +74,14 @@ static inline kf_real_vec kf_real_reverse(kf_real_vec v)
 static inline void kf_real_bin_pairs(const kiss_fft_cpx *src, kiss_fft_cpx *dst,
                                     const kiss_fft_cpx *twiddles, int ncfft, int inverse)
 {
+#if defined(KF_GCC_SPEED_PATHS) && defined(__FAST_MATH__) && defined(__SSE2__)
+    /* Match the separate float stores in the first column of the packed
+     * radix-3 butterfly when reading the complex FFT's output. */
+    const int separate = !inverse;
+#else
+    const int separate = 0;
+#endif
+
     /* The low and mirrored bins run in opposite directions. For an odd
      * pair count, the last iteration has only one valid twiddle. */
     for (int k = 1; k <= ncfft / 2; k += 2) {
@@ -64,9 +90,9 @@ static inline void kf_real_bin_pairs(const kiss_fft_cpx *src, kiss_fft_cpx *dst,
         kf_real_vec low, high, tw;
 
         if (single) {
-            low  = (kf_real_vec){src[k].r, src[k].i};
-            high = (kf_real_vec){src[mirror].r, src[mirror].i};
-            tw   = (kf_real_vec){twiddles[k - 1].r, twiddles[k - 1].i};
+            low  = kf_real_load_bin(src + k, separate);
+            high = kf_real_load_bin(src + mirror, separate);
+            tw   = kf_real_load_bin(twiddles + k - 1, 0);
         } else {
             low  = kf_real_load(src + k);
             high = kf_real_reverse(kf_real_load(src + mirror - 1));
@@ -92,8 +118,8 @@ static inline void kf_real_bin_pairs(const kiss_fft_cpx *src, kiss_fft_cpx *dst,
         }
 
         if (single) {
-            dst[k] = (kiss_fft_cpx){low[0], low[1]};
-            dst[mirror] = (kiss_fft_cpx){high[0], high[1]};
+            kf_real_store_bin(dst + k, low);
+            kf_real_store_bin(dst + mirror, high);
         } else {
             kf_real_store(dst + k, low);
             kf_real_store(dst + mirror - 1, kf_real_reverse(high));
@@ -156,6 +182,17 @@ void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *fr
     }
 
     ncfft = st->substate->nfft;
+
+#ifdef KF_REAL_SIMD
+    /* For two samples the complex FFT is the identity. Read both inputs
+     * before writing the bins, since the buffers may coincide. */
+    if (__builtin_types_compatible_p(kiss_fft_scalar, float) &&
+            __builtin_expect(ncfft == 1, 0)) {
+        const kiss_fft_scalar even = timedata[0], odd = timedata[1];
+        kf_real_store(freqdata, (kf_real_vec){even + odd, 0, even - odd, 0});
+        return;
+    }
+#endif
 
     /*perform the parallel fft of two real signals packed in real,imag*/
     kiss_fft( st->substate , (const kiss_fft_cpx*)timedata, st->tmpbuf );
@@ -232,8 +269,17 @@ void kiss_fftri(kiss_fftr_cfg st,const kiss_fft_cpx *freqdata,kiss_fft_scalar *t
 
 #ifdef KF_REAL_SIMD
     if (__builtin_types_compatible_p(kiss_fft_scalar, float)) {
-        kf_real_bin_pairs(freqdata, st->tmpbuf, st->super_twiddles, ncfft, 1);
-    } else
+        const kiss_fft_cfg substate = st->substate;
+        kiss_fft_cpx *tmpbuf = st->tmpbuf;
+        /* DC and Nyquist already give both samples in this case. */
+        if (ncfft == 1) {
+            memcpy(timedata, tmpbuf, sizeof(*tmpbuf));
+            return;
+        }
+        kf_real_bin_pairs(freqdata, tmpbuf, st->super_twiddles, ncfft, 1);
+        kiss_fft(substate, tmpbuf, (kiss_fft_cpx *)timedata);
+        return;
+    }
 #endif
     for (k = 1; k <= ncfft / 2; ++k) {
         kiss_fft_cpx fk, fnkc, fek, fok, tmp;

@@ -75,6 +75,40 @@ double snr_compare( kiss_fft_cpx * vec1,kiss_fft_cpx * vec2, int n)
     return snr;
 }
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+/* A shifted impulse checks the phase of every bin, including the last
+ * unpaired bin and the midpoint shared by the two halves. */
+static void check_short_real(int n)
+{
+    kiss_fft_scalar data[16] = {0, 1};
+    kiss_fft_cpx bins[9];
+    kiss_fftr_cfg forward = kiss_fftr_alloc(n, 0, NULL, NULL);
+    kiss_fftr_cfg inverse = kiss_fftr_alloc(n, 1, NULL, NULL);
+    const double step = -2 * acos(-1.0) / n;
+    int k;
+
+    if (!forward || !inverse)
+        exit(1);
+    kiss_fftr(forward, data, bins);
+    for (k = 0; k <= n / 2; ++k) {
+        if (!(fabs(bins[k].r - cos(k * step)) < 1e-5 &&
+              fabs(bins[k].i - sin(k * step)) < 1e-5)) {
+            fprintf(stderr, "Incorrect real FFT at length %d, bin %d\n", n, k);
+            exit(1);
+        }
+    }
+    kiss_fftri(inverse, bins, data);
+    for (k = 0; k < n; ++k) {
+        if (!(fabs(data[k] - (k == 1 ? n : 0)) < 1e-5)) {
+            fprintf(stderr, "Incorrect inverse real FFT at length %d, sample %d\n", n, k);
+            exit(1);
+        }
+    }
+    kiss_fftr_free(forward);
+    kiss_fftr_free(inverse);
+}
+#endif
+
 #ifndef NUMFFTS
 #define NUMFFTS 10000
 #endif
@@ -103,6 +137,10 @@ int main(int argc,char ** argv)
     kiss_fft_scalar zero;
     memset(&zero,0,sizeof(zero) ); // ugly way of setting short,int,float,double, or __m128 to zero
 
+#if !defined(FIXED_POINT) && !defined(USE_SIMD)
+    for (i = 2; i <= 16; i += 2)
+        check_short_real(i);
+#endif
     srand(time(0));
 
     for (i=0;i<nfft;++i) {
